@@ -1,0 +1,722 @@
+diff --git a/include/sway/tree/container.h b/include/sway/tree/container.h
+index d878054..aff595d 100644
+--- a/include/sway/tree/container.h
++++ b/include/sway/tree/container.h
+@@ -100,6 +100,9 @@ struct sway_container {
+ 	int title_width;
+ 
+ 	char *title_format;
++	// Automatically generated label for distinguishing windows that share the
++	// same title, e.g. "Terminal [1]" and "Terminal [2]".
++	char *duplicate_mark;
+ 
+ 	enum sway_container_layout prev_split_layout;
+ 
+@@ -181,6 +184,13 @@ void container_update_title_bar(struct sway_container *container);
+ 
+ void container_update_marks(struct sway_container *container);
+ 
++void container_update_formatted_title(struct sway_container *container);
++
++/**
++ * Recalculate automatic duplicate-title marks for all windows.
++ */
++void container_update_duplicate_marks(void);
++
+ size_t parse_title_format(struct sway_container *container, char *buffer);
+ 
+ size_t container_build_representation(enum sway_container_layout layout,
+diff --git a/sway/commands/mark.c b/sway/commands/mark.c
+index 77c8d23..9d76fec 100644
+--- a/sway/commands/mark.c
++++ b/sway/commands/mark.c
+@@ -59,6 +59,7 @@ struct cmd_results *cmd_mark(int argc, char **argv) {
+ 
+ 	free(mark);
+ 	container_update_marks(container);
++	container_update_duplicate_marks();
+ 	if (container->view) {
+ 		view_execute_criteria(container->view);
+ 	}
+diff --git a/sway/commands/unmark.c b/sway/commands/unmark.c
+index 4aba5ba..254ef11 100644
+--- a/sway/commands/unmark.c
++++ b/sway/commands/unmark.c
+@@ -49,6 +49,7 @@ struct cmd_results *cmd_unmark(int argc, char **argv) {
+ 		// Remove all marks from all containers
+ 		root_for_each_container(remove_all_marks_iterator, NULL);
+ 	}
++	container_update_duplicate_marks();
+ 	free(mark);
+ 
+ 	return cmd_results_new(CMD_SUCCESS, NULL);
+diff --git a/sway/criteria.c b/sway/criteria.c
+index 6be6e70..82d16bb 100644
+--- a/sway/criteria.c
++++ b/sway/criteria.c
+@@ -176,6 +176,10 @@ static bool criteria_matches_container(struct criteria *criteria,
+ 				break;
+ 			}
+ 		}
++		if (!exists && con->duplicate_mark &&
++				regex_cmp(con->duplicate_mark, criteria->con_mark->regex) >= 0) {
++			exists = true;
++		}
+ 		if (!exists) {
+ 			return false;
+ 		}
+diff --git a/sway/ipc-json.c b/sway/ipc-json.c
+index 3b69ad3..1bba072 100644
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -768,7 +768,20 @@ static void ipc_json_describe_container(struct sway_container *c, json_object *o
+ 	json_object *marks = json_object_new_array();
+ 	list_t *con_marks = c->marks;
+ 	for (int i = 0; i < con_marks->length; ++i) {
+-		json_object_array_add(marks, json_object_new_string(con_marks->items[i]));
++		char *mark = con_marks->items[i];
++		if (mark[0] != '_') {
++			json_object_array_add(marks, json_object_new_string(mark));
++		}
++	}
++	if (c->duplicate_mark) {
++		json_object_array_add(marks,
++				json_object_new_string(c->duplicate_mark));
++	}
++	for (int i = 0; i < con_marks->length; ++i) {
++		char *mark = con_marks->items[i];
++		if (mark[0] == '_') {
++			json_object_array_add(marks, json_object_new_string(mark));
++		}
+ 	}
+ 
+ 	json_object_object_add(object, "marks", marks);
+diff --git a/sway/ipc-server.c b/sway/ipc-server.c
+index b934bb5..429576f 100644
+--- a/sway/ipc-server.c
++++ b/sway/ipc-server.c
+@@ -607,6 +607,10 @@ static void ipc_get_marks_callback(struct sway_container *con, void *data) {
+ 		char *mark = (char *)con->marks->items[i];
+ 		json_object_array_add(marks, json_object_new_string(mark));
+ 	}
++	if (con->duplicate_mark) {
++		json_object_array_add(marks,
++				json_object_new_string(con->duplicate_mark));
++	}
+ }
+ 
+ void ipc_client_handle_command(struct ipc_client *client, uint32_t payload_length,
+diff --git a/sway/sway.5.scd b/sway/sway.5.scd
+index 952d243..9b6c9f3 100644
+--- a/sway/sway.5.scd
++++ b/sway/sway.5.scd
+@@ -873,6 +873,11 @@ The default colors are:
+ 	Any mark that starts with an underscore will not be drawn even if
+ 	*show_marks* is yes. The default is _yes_.
+ 
++When multiple windows have the exact same title, sway automatically exposes
++unique marks for them as _<title> [1]_, _<title> [2]_, and so on. These marks
++are included in the IPC tree and may be used with *con_mark* criteria. They do
++not replace user-defined marks; user marks and *title_format* are preserved.
++
+ *opacity* [set|plus|minus] <value>
+ 	Adjusts the opacity of the window between 0 (completely transparent) and
+ 	1 (completely opaque). If the operation is omitted, _set_ will be used.
+diff --git a/sway/tree/container.c b/sway/tree/container.c
+index 6880841..6423635 100644
+--- a/sway/tree/container.c
++++ b/sway/tree/container.c
+@@ -17,6 +17,7 @@
+ #include "sway/output.h"
+ #include "sway/server.h"
+ #include "sway/tree/arrange.h"
++#include "sway/tree/root.h"
+ #include "sway/tree/view.h"
+ #include "sway/tree/workspace.h"
+ #include "sway/xdg_decoration.h"
+@@ -455,6 +456,7 @@ void container_destroy(struct sway_container *con) {
+ 	free(con->title);
+ 	free(con->formatted_title);
+ 	free(con->title_format);
++	free(con->duplicate_mark);
+ 	list_free(con->pending.children);
+ 	list_free(con->current.children);
+ 
+@@ -503,6 +505,10 @@ void container_begin_destroy(struct sway_container *con) {
+ 	if (con->pending.parent || con->pending.workspace) {
+ 		container_detach(con);
+ 	}
++
++	if (con->view && con->duplicate_mark) {
++		container_update_duplicate_marks();
++	}
+ }
+ 
+ void container_reap_empty(struct sway_container *con) {
+@@ -625,6 +631,16 @@ static size_t append_prop(char *buffer, const char *value) {
+ 	}
+ }
+ 
++static const char *container_title_text(struct sway_container *container) {
++	if (container->duplicate_mark) {
++		return container->duplicate_mark;
++	}
++	if (container->view) {
++		return view_get_title(container->view);
++	}
++	return NULL;
++}
++
+ /**
+  * Calculate and return the length of the formatted title.
+  * If buffer is not NULL, also populate the buffer with the formatted title.
+@@ -632,7 +648,7 @@ static size_t append_prop(char *buffer, const char *value) {
+ size_t parse_title_format(struct sway_container *container, char *buffer) {
+ 	if (!container->title_format || strcmp(container->title_format, "%title") == 0) {
+ 		if (container->view) {
+-			return append_prop(buffer, view_get_title(container->view));
++			return append_prop(buffer, container_title_text(container));
+ 		} else {
+ 			return container_build_representation(container->pending.layout, container->pending.children, buffer);
+ 		}
+@@ -649,7 +665,7 @@ size_t parse_title_format(struct sway_container *container, char *buffer) {
+ 
+ 		if (has_prefix(next, "%title")) {
+ 			if (container->view) {
+-				len += append_prop(buffer, view_get_title(container->view));
++				len += append_prop(buffer, container_title_text(container));
+ 			} else {
+ 				len += container_build_representation(container->pending.layout, container->pending.children, buffer);
+ 			}
+@@ -694,6 +710,168 @@ size_t parse_title_format(struct sway_container *container, char *buffer) {
+ 	return len;
+ }
+ 
++void container_update_formatted_title(struct sway_container *con) {
++	if (!con->view) {
++		container_update_representation(con);
++		return;
++	}
++
++	free(con->formatted_title);
++	con->formatted_title = NULL;
++
++	size_t len = parse_title_format(con, NULL);
++	if (len) {
++		char *buffer = calloc(len + 1, sizeof(char));
++		if (!sway_assert(buffer, "Unable to allocate title string")) {
++			return;
++		}
++		parse_title_format(con, buffer);
++		con->formatted_title = buffer;
++	}
++
++	if (con->title_bar.title_text && len) {
++		sway_text_node_set_text(con->title_bar.title_text,
++			con->formatted_title);
++		container_arrange_title_bar(con);
++	} else if (len) {
++		container_update_title_bar(con);
++	} else {
++		if (con->title_bar.title_text) {
++			wlr_scene_node_destroy(con->title_bar.title_text->node);
++			con->title_bar.title_text = NULL;
++		}
++		container_update_marks(con);
++	}
++}
++
++static void collect_duplicate_candidate(struct sway_container *con, void *data) {
++	if (!con->view || con->node.destroying) {
++		return;
++	}
++	if (!con->title || !con->title[0]) {
++		return;
++	}
++	list_add((list_t *)data, con);
++}
++
++static int compare_duplicate_candidates(const void *left, const void *right) {
++	struct sway_container *a = *(struct sway_container *const *)left;
++	struct sway_container *b = *(struct sway_container *const *)right;
++	int cmp = strcmp(a->title, b->title);
++	if (cmp != 0) {
++		return cmp;
++	}
++	if (a->node.id < b->node.id) {
++		return -1;
++	}
++	if (a->node.id > b->node.id) {
++		return 1;
++	}
++	return 0;
++}
++
++static bool duplicate_label_in_list(list_t *labels, const char *label) {
++	for (int i = 0; i < labels->length; ++i) {
++		if (strcmp(labels->items[i], label) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static char *make_duplicate_label(const char *title, int suffix) {
++	size_t size = strlen(title) + 32;
++	char *label = malloc(size);
++	if (!label) {
++		return NULL;
++	}
++	snprintf(label, size, "%s [%d]", title, suffix);
++	return label;
++}
++
++void container_update_duplicate_marks(void) {
++	if (!root || !root->outputs || !root->fallback_output) {
++		return;
++	}
++
++	list_t *containers = create_list();
++	root_for_each_container(collect_duplicate_candidate, containers);
++	if (!containers->length) {
++		list_free(containers);
++		return;
++	}
++
++	list_qsort(containers, compare_duplicate_candidates);
++	char **new_marks = calloc(containers->length, sizeof(char *));
++	list_t *assigned = create_list();
++	if (!new_marks) {
++		list_free(containers);
++		return;
++	}
++
++	int i = 0;
++	while (i < containers->length) {
++		struct sway_container *first = containers->items[i];
++		int j = i + 1;
++		while (j < containers->length) {
++			struct sway_container *next = containers->items[j];
++			if (strcmp(first->title, next->title) != 0) {
++				break;
++			}
++			++j;
++		}
++
++		if (j - i > 1) {
++			int suffix = 1;
++			for (int k = i; k < j; ++k) {
++				char *label = NULL;
++				do {
++					free(label);
++					label = make_duplicate_label(first->title, suffix++);
++					if (!label) {
++						break;
++					}
++				} while (container_find_mark(label) ||
++						duplicate_label_in_list(assigned, label));
++				new_marks[k] = label;
++				if (label) {
++					list_add(assigned, strdup(label));
++				}
++			}
++		}
++		i = j;
++	}
++
++	list_t *changed = create_list();
++	for (int k = 0; k < containers->length; ++k) {
++		struct sway_container *con = containers->items[k];
++		bool same = false;
++		if (con->duplicate_mark && new_marks[k]) {
++			same = strcmp(con->duplicate_mark, new_marks[k]) == 0;
++		} else if (!con->duplicate_mark && !new_marks[k]) {
++			same = true;
++		}
++		if (!same) {
++			free(con->duplicate_mark);
++			con->duplicate_mark = new_marks[k];
++			new_marks[k] = NULL;
++			list_add(changed, con);
++		}
++		free(new_marks[k]);
++	}
++
++	for (int k = 0; k < changed->length; ++k) {
++		struct sway_container *con = changed->items[k];
++		container_update_formatted_title(con);
++		ipc_event_window(con, "mark");
++	}
++
++	list_free(changed);
++	list_free_items_and_destroy(assigned);
++	free(new_marks);
++	list_free(containers);
++}
++
+ /**
+  * Calculate and return the length of the tree representation.
+  * An example tree representation is: V[Terminal, Firefox]
+diff --git a/sway/tree/view.c b/sway/tree/view.c
+index 83b4972..d061887 100644
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -1116,32 +1116,10 @@ void view_update_title(struct sway_view *view, bool force) {
+ 	}
+ 
+ 	free(view->container->title);
+-	free(view->container->formatted_title);
+-
+-	size_t len = parse_title_format(view->container, NULL);
+-
+-	if (len) {
+-		char *buffer = calloc(len + 1, sizeof(char));
+-		if (!sway_assert(buffer, "Unable to allocate title string")) {
+-			return;
+-		}
+-
+-		parse_title_format(view->container, buffer);
+-		view->container->formatted_title = buffer;
+-	} else {
+-		view->container->formatted_title = NULL;
+-	}
+-
+ 	view->container->title = title ? strdup(title) : NULL;
+ 
+-	// Update title after the global font height is updated
+-	if (view->container->title_bar.title_text && len) {
+-		sway_text_node_set_text(view->container->title_bar.title_text,
+-			view->container->formatted_title);
+-		container_arrange_title_bar(view->container);
+-	} else {
+-		container_update_title_bar(view->container);
+-	}
++	container_update_duplicate_marks();
++	container_update_formatted_title(view->container);
+ 
+ 	ipc_event_window(view->container, "title");
+ 
+diff --git a/tests/duplicate_windows.py b/tests/duplicate_windows.py
+new file mode 100755
+index 0000000..7727afe
+--- /dev/null
++++ b/tests/duplicate_windows.py
+@@ -0,0 +1,318 @@
++#!/usr/bin/env python3
++"""Headless integration test for automatic duplicate-title marks."""
++
++import json
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++from pathlib import Path
++
++
++ROOT = Path(__file__).resolve().parents[1]
++SWAY = Path(os.environ.get("SWAY_BIN", ROOT / "build/sway/sway"))
++SWAYMSG = Path(os.environ.get("SWAYMSG_BIN", ROOT / "build/swaymsg/swaymsg"))
++FOOT = shutil.which("foot")
++
++
++def wait_until(predicate, timeout=5.0, message="condition not met"):
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        value = predicate()
++        if value is not None:
++            return value
++        time.sleep(0.05)
++    raise AssertionError(message)
++
++
++class HeadlessSway:
++    def __init__(self, tmpdir):
++        self.tmpdir = Path(tmpdir)
++        self.runtime = self.tmpdir / "run"
++        self.config_home = self.tmpdir / "config"
++        self.home = self.tmpdir / "home"
++        self.runtime.mkdir(mode=0o700)
++        self.config_home.mkdir()
++        self.home.mkdir()
++        config = self.config_home / "sway.conf"
++        config.write_text("xwayland disable\n")
++
++        self.env = os.environ.copy()
++        for key in ("DISPLAY", "SWAYSOCK", "WAYLAND_DISPLAY"):
++            self.env.pop(key, None)
++        self.env.update({
++            "XDG_RUNTIME_DIR": str(self.runtime),
++            "XDG_CONFIG_HOME": str(self.config_home),
++            "HOME": str(self.home),
++            "WLR_BACKENDS": "headless",
++            "WLR_RENDERER": "pixman",
++            "WLR_NO_HARDWARE_CURSORS": "1",
++            "WLR_LIBINPUT_NO_DEVICES": "1",
++        })
++        self.log_path = self.tmpdir / "sway.log"
++        self.log = self.log_path.open("w")
++        self.proc = subprocess.Popen(
++            [str(SWAY), "-c", str(config)],
++            env=self.env,
++            stdout=self.log,
++            stderr=subprocess.STDOUT,
++        )
++
++        self.socket = wait_until(self._find_socket, message="sway IPC socket not created")
++        self.env["SWAYSOCK"] = str(self.socket)
++        self.wayland = wait_until(self._find_wayland, message="Wayland socket not created")
++        client_env = self.env.copy()
++        client_env["WAYLAND_DISPLAY"] = self.wayland
++        self.client_env = client_env
++        self.clients = []
++
++    def _find_socket(self):
++        for path in self.runtime.glob("sway-ipc.*.sock"):
++            return path
++        if self.proc.poll() is not None:
++            raise AssertionError(
++                f"sway exited early ({self.proc.returncode}):\n"
++                f"{self.log_path.read_text(errors='replace')}"
++            )
++        return None
++
++    def _find_wayland(self):
++        for path in self.runtime.glob("wayland-*"):
++            if not path.name.endswith(".lock"):
++                return path.name
++        return None
++
++    def command(self, command, expected=True):
++        result = subprocess.run(
++            [str(SWAYMSG), command],
++            env=self.env,
++            text=True,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            check=True,
++        )
++        data = json.loads(result.stdout) if result.stdout.strip() else []
++        if expected:
++            if isinstance(data, list):
++                if not data or not all(item.get("success") for item in data):
++                    raise AssertionError(f"command failed: {command}: {data}")
++            elif not data.get("success"):
++                raise AssertionError(f"command failed: {command}: {data}")
++        return data
++
++    def get_tree(self):
++        result = subprocess.run(
++            [str(SWAYMSG), "-t", "get_tree"],
++            env=self.env,
++            text=True,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            check=True,
++        )
++        return json.loads(result.stdout)
++
++    def get_marks(self):
++        result = subprocess.run(
++            [str(SWAYMSG), "-t", "get_marks"],
++            env=self.env,
++            text=True,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            check=True,
++        )
++        return json.loads(result.stdout)
++
++    def windows(self):
++        windows = []
++
++        def walk(node, workspace=""):
++            if node.get("type") == "workspace":
++                workspace = node.get("name") or ""
++            if (
++                node.get("type") in ("con", "floating_con")
++                and (node.get("app_id") or node.get("window") is not None)
++                and not node.get("nodes")
++                and not node.get("floating_nodes")
++            ):
++                windows.append({
++                    "id": node["id"],
++                    "name": node.get("name"),
++                    "marks": list(node.get("marks") or []),
++                    "workspace": workspace,
++                    "focused": bool(node.get("focused")),
++                })
++            for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
++                walk(child, workspace)
++
++        walk(self.get_tree())
++        return windows
++
++    def launch_window(self, title, app_id="dup-test", title_change_flag=None):
++        if title_change_flag is None:
++            command = "sleep 120"
++        else:
++            escaped = title.replace("'", "'\\''")
++            command = (
++                f"printf '\\033]2;{escaped}\\007'; "
++                f"while [ ! -e '{title_change_flag}' ]; do sleep 0.05; done; "
++                "printf '\\033]2;CHANGED\\007'; sleep 120"
++            )
++        client = subprocess.Popen(
++            [
++                FOOT,
++                "-c", "/dev/null",
++                "-H",
++                "-T", title,
++                "-a", app_id,
++                "sh", "-c", command,
++            ],
++            env=self.client_env,
++            stdout=subprocess.DEVNULL,
++            stderr=subprocess.DEVNULL,
++        )
++        self.clients.append(client)
++        return client
++
++    def stop(self):
++        for client in self.clients:
++            if client.poll() is None:
++                client.terminate()
++        for client in self.clients:
++            try:
++                client.wait(timeout=1)
++            except subprocess.TimeoutExpired:
++                client.kill()
++                client.wait()
++        if self.proc.poll() is None:
++            self.proc.terminate()
++            try:
++                self.proc.wait(timeout=2)
++            except subprocess.TimeoutExpired:
++                self.proc.kill()
++                self.proc.wait()
++        self.log.close()
++
++
++def test_duplicate_title_marks(sway):
++    def wait_windows(count):
++        return wait_until(
++            lambda: windows if len(windows := sway.windows()) == count else None,
++            message=f"{count} windows did not appear",
++        )
++
++    sway.command("workspace 1")
++    sway.launch_window("WINDOW")
++    first = wait_until(
++        lambda: next((w for w in sway.windows() if w["name"] == "WINDOW"), None),
++        message="first window did not appear",
++    )
++    assert first["marks"] == [], first
++
++    sway.command("workspace 2")
++    sway.launch_window("WINDOW")
++    windows = wait_windows(2)
++    windows.sort(key=lambda w: w["id"])
++    assert [w["name"] for w in windows] == ["WINDOW", "WINDOW"], windows
++    assert [w["marks"] for w in windows] == [["WINDOW [1]"], ["WINDOW [2]"]], windows
++    assert {w["workspace"] for w in windows} == {"1", "2"}, windows
++    first_id, second_id = windows[0]["id"], windows[1]["id"]
++
++    assert set(sway.get_marks()) == {"WINDOW [1]", "WINDOW [2]"}
++
++    sway.command('[con_mark="WINDOW \\[1\\]"] focus')
++    focused = wait_until(
++        lambda: next((w for w in sway.windows() if w["focused"]), None),
++        message="mark focus failed",
++    )
++    assert focused["id"] == first_id, focused
++    sway.command('[con_mark="WINDOW \\[2\\]"] focus')
++    focused = wait_until(
++        lambda: next((w for w in sway.windows() if w["focused"]), None),
++        message="mark focus failed",
++    )
++    assert focused["id"] == second_id, focused
++
++    # Existing user marks and title_format must continue to work alongside the
++    # generated duplicate-title mark.
++    sway.command(f'[con_id={first_id}] mark "User Label"')
++    sway.command(f'[con_id={first_id}] title_format "FORMAT %title"')
++    marked = wait_until(
++        lambda: next((w for w in sway.windows() if w["id"] == first_id), None),
++        message="window disappeared",
++    )
++    assert marked["marks"] == ["User Label", "WINDOW [1]"], marked
++    assert marked["name"] == "WINDOW", marked
++
++    # Closing one duplicate clears the generated mark on the survivor.
++    sway.command(f"[con_id={second_id}] kill")
++    survivor = wait_windows(1)[0]
++    assert survivor["id"] == first_id, survivor
++    assert survivor["marks"] == ["User Label"], survivor
++    assert survivor["name"] == "WINDOW", survivor
++
++    # A title change that splits a duplicate group clears both generated marks.
++    flag = sway.tmpdir / "change-title"
++    sway.command("workspace 2")
++    sway.launch_window("WINDOW", title_change_flag=flag)
++    trio = wait_windows(2)
++    assert sorted(w["id"] for w in trio) != [], trio
++    gen = [w for w in trio if w["id"] != first_id][0]
++    assert gen["marks"] == ["WINDOW [2]"], gen
++    flag.write_text("go")
++    changed = wait_until(
++        lambda: next((w for w in sway.windows() if w["id"] == gen["id"] and w["name"] == "CHANGED"), None),
++        message="title change was not observed",
++    )
++    assert changed["marks"] == [], changed
++    survivor = next(w for w in sway.windows() if w["id"] == first_id)
++    assert survivor["marks"] == ["User Label"], survivor
++
++    # Three duplicates are numbered [1], [2], [3].
++    sway.command(f"[con_id={first_id}] unmark")
++    sway.command(f"[con_id={first_id}] title_format %title")
++    sway.command(f"[con_id={gen['id']}] kill")
++    sway.command(f"[con_id={first_id}] kill")
++    wait_windows(0)
++    sway.command("workspace 1")
++    sway.launch_window("TRIPLE")
++    sway.command("workspace 2")
++    sway.launch_window("TRIPLE")
++    sway.command("workspace 3")
++    sway.launch_window("TRIPLE")
++    wait_windows(3)
++    triple = sorted(
++        [w for w in sway.windows() if w["name"] == "TRIPLE"],
++        key=lambda w: w["id"],
++    )
++    assert [w["marks"] for w in triple] == [
++        ["TRIPLE [1]"],
++        ["TRIPLE [2]"],
++        ["TRIPLE [3]"],
++    ], triple
++
++
++def main():
++    if not SWAY.exists() or not SWAYMSG.exists():
++        print(f"missing built binaries: {SWAY} or {SWAYMSG}", file=sys.stderr)
++        return 2
++    if not FOOT:
++        print("foot is required to run this integration test", file=sys.stderr)
++        return 2
++    with tempfile.TemporaryDirectory(prefix="sway-duplicate-test-") as tmpdir:
++        sway = HeadlessSway(tmpdir)
++        try:
++            test_duplicate_title_marks(sway)
++        except Exception:
++            print("--- sway log ---", file=sys.stderr)
++            print(sway.log_path.read_text(errors="replace"), file=sys.stderr)
++            raise
++        finally:
++            sway.stop()
++    print("duplicate-window mark integration test passed")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
