@@ -1,0 +1,68 @@
+--- a/dmenu.h
++++ b/dmenu.h
+@@ -17,6 +17,10 @@
+     const struct prompt *prompt, enum dmenu_mode format,
+     const char *nth_format, char nth_delim);
+ 
++void dmenu_action_event(
++    const struct application *app, size_t custom_idx,
++    const char *nth_format, char nth_delim);
++
+ void dmenu_try_icon_list(
+     struct application_list *applications,
+     icon_theme_list_t themes, int icon_size);
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -331,6 +331,30 @@
+     tll_free(entries);
+ }
+ 
++void
++dmenu_action_event(const struct application *app, size_t custom_idx,
++                   const char *nth_format, char nth_delim)
++{
++    if (app == NULL)
++        return;
++
++    const char32_t *output = app->dmenu_input;
++    char32_t *column_output = NULL;
++    if (nth_format != NULL) {
++        column_output = nth_column(output, nth_delim, nth_format);
++        output = column_output;
++    }
++
++    char *text = ac32tombs(output);
++    if (text != NULL) {
++        printf("%c%zu\t%s\n", 0x1e, custom_idx, text);
++        fflush(stdout);
++    }
++
++    free(column_output);
++    free(text);
++}
++
+ bool
+ dmenu_execute(const struct application *app, ssize_t index,
+               const struct prompt *prompt, enum dmenu_mode format,
+--- a/wayland.c
++++ b/wayland.c
+@@ -960,6 +960,19 @@
+     case BIND_ACTION_CUSTOM_18:
+     case BIND_ACTION_CUSTOM_19: {
+         const size_t idx = action - BIND_ACTION_CUSTOM_1;
++        if (wayl->conf->dmenu.enabled &&
++            getenv("FUZZEL_DMENU_PERSISTENT_ACTIONS") != NULL)
++        {
++            const struct match *match = matches_get_match(wayl->matches);
++            const struct application *app =
++                match != NULL ? match->application : NULL;
++            if (app != NULL) {
++                dmenu_action_event(
++                    app, idx + 1, wayl->conf->dmenu.accept_nth_format,
++                    wayl->conf->dmenu.nth_delim);
++            }
++            return true;
++        }
+         execute_selected(seat, false, 10 + idx);
+         return true;
+     }

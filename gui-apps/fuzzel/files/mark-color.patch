@@ -1,0 +1,183 @@
+--- a/config.h
++++ b/config.h
+@@ -209,6 +209,7 @@
+         struct rgba selection;
+         struct rgba selection_text;
+         struct rgba selection_match;
++        struct rgba mark;
+         struct rgba counter;
+         struct rgba placeholder;
+     } colors;
+--- a/config.c
++++ b/config.c
+@@ -1096,6 +1096,9 @@
+     else if (strcmp(key, "selection-match") == 0)
+         return value_to_color(ctx, true, &conf->colors.selection_match);
+ 
++    else if (strcmp(key, "mark") == 0)
++        return value_to_color(ctx, true, &conf->colors.mark);
++
+     else if (strcmp(key, "counter") == 0)
+         return value_to_color(ctx, true, &conf->colors.counter);
+ 
+@@ -1710,6 +1713,7 @@
+             .selection = conf_hex_to_rgba(0xeee8d5ff),
+             .selection_text = conf_hex_to_rgba(0x586e75ff),
+             .selection_match = conf_hex_to_rgba(0xcb4b16ff),
++            .mark = conf_hex_to_rgba(0xcb4b16ff),
+             .counter = conf_hex_to_rgba(0x93a1a1ff),
+             .placeholder = conf_hex_to_rgba(0x93a1a1ff),
+         },
+--- a/render.c
++++ b/render.c
+@@ -88,6 +88,7 @@
+     pixman_color_t pix_selection_color;
+     pixman_color_t pix_selection_text_color;
+     pixman_color_t pix_selection_match_color;
++    pixman_color_t pix_mark_color;
+     pixman_color_t pix_counter_color;
+     pixman_color_t pix_placeholder_color;
+ 
+@@ -1839,9 +1840,7 @@
+     }
+ 
+     if (match->application->marked) {
+-        pixman_color_t mark_color = is_selected
+-            ? render->pix_selection_match_color
+-            : render->pix_match_color;
++        pixman_color_t mark_color = render->pix_mark_color;
+         const int mark_x =
+             render->border_size + max(1, (int)render->x_margin / 5);
+         const int mark_w = max(2, (int)roundf(3 * render->scale));
+@@ -2156,6 +2155,7 @@
+     render->pix_selection_color = rgba2pixman(gamma_correct, conf->colors.selection);
+     render->pix_selection_text_color = rgba2pixman(gamma_correct, conf->colors.selection_text);
+     render->pix_selection_match_color = rgba2pixman(gamma_correct, conf->colors.selection_match);
++    render->pix_mark_color = rgba2pixman(gamma_correct, conf->colors.mark);
+     render->pix_counter_color = rgba2pixman(gamma_correct, conf->colors.counter);
+     render->pix_placeholder_color = rgba2pixman(gamma_correct, conf->colors.placeholder);
+ }
+--- a/main.c
++++ b/main.c
+@@ -416,6 +416,7 @@
+            "  -S,--selection-text-color=HEX  text color of selected item (586e75ff)\n"
+            "  -M,--selection-match-color=HEX color of matched substring in selection\n"
+            "                                 (cb4b16ff)\n"
++           "     --mark-color=HEX           color of multi-select mark accent bar (cb4b16ff)\n"
+            "     --selection-radius          border radius of the selected entry (0)\n"
+            "     --counter-color             color of the match count (93a1a1)\n"
+            "  -B,--border-width=INT          width of border, in pixels (1)\n"
+@@ -1199,6 +1200,7 @@
+     #define OPT_DMENU_MESSAGE_MODE           312
+     #define OPT_MESSAGE_COLOR                313
+     #define OPT_GENERIC_OVERRIDE             314
++    #define OPT_MARK_COLOR                   315
+ 
+     static const struct option longopts[] = {
+         {"config",               required_argument, 0, OPT_CONFIG},
+@@ -1238,6 +1240,7 @@
+         {"selection-color",      required_argument, 0, 's'},
+         {"selection-text-color", required_argument, 0, 'S'},
+         {"selection-match-color",required_argument, 0, 'M'},
++        {"mark-color",           required_argument, 0, OPT_MARK_COLOR},
+         {"selection-radius",     required_argument, 0, OPT_SELECTION_RADIUS},
+         {"counter-color",        required_argument, 0, OPT_COUNTER_COLOR},
+         {"border-width",         required_argument, 0, 'B'},
+@@ -1332,6 +1335,7 @@
+         bool selection_color_set:1;
+         bool selection_text_color_set:1;
+         bool selection_match_color_set:1;
++        bool mark_color_set:1;
+         bool selection_border_radius_set:1;
+         bool counter_color_set:1;
+         bool border_color_set:1;
+@@ -1892,6 +1896,24 @@
+             break;
+         }
+ 
++        case OPT_MARK_COLOR: {
++            const char *clr_start = optarg;
++            if (clr_start[0] == '#')
++                clr_start++;
++
++            errno = 0;
++            char *end = NULL;
++            uint32_t mark_color = strtoul(clr_start, &end, 16);
++            if (errno != 0 || end == NULL || *end != '\0' || (end - clr_start) != 8) {
++                fprintf(stderr, "mark-color: %s: invalid color\n", optarg);
++                return EXIT_FAILURE;
++            }
++            cmdline_overrides.conf.colors.mark =
++                conf_hex_to_rgba(mark_color);
++            cmdline_overrides.mark_color_set = true;
++            break;
++        }
++
+         case OPT_COUNTER_COLOR: {
+             const char *clr_start = optarg;
+             if (clr_start[0] == '#')
+@@ -2469,6 +2491,8 @@
+         conf.colors.selection_text = cmdline_overrides.conf.colors.selection_text;
+     if (cmdline_overrides.selection_match_color_set)
+         conf.colors.selection_match = cmdline_overrides.conf.colors.selection_match;
++    if (cmdline_overrides.mark_color_set)
++        conf.colors.mark = cmdline_overrides.conf.colors.mark;
+     if (cmdline_overrides.selection_border_radius_set)
+         conf.selection_border.radius = cmdline_overrides.conf.selection_border.radius;
+     if (cmdline_overrides.counter_color_set)
+--- a/doc/fuzzel.ini.5.scd
++++ b/doc/fuzzel.ini.5.scd
+@@ -496,6 +496,10 @@
+ 	Text (foreground) color of the matched substring of the
+ 	selected entry. Default: _cb4b16ff_.
+ 
++*mark*
++	Color of the multi-select mark accent bar. Default:
++	_cb4b16ff_.
++
+ *counter*=_HEX_
+ 	The color of the match count stats printed at the right-hand side
+ 	of the input prompt. See *COLORS*. Default: _93a1a1ff_.
+--- a/doc/fuzzel.1.scd
++++ b/doc/fuzzel.1.scd
+@@ -330,6 +330,10 @@
+ 	part in each application's name is highlighted with this color.
+ 	See *COLORS*. Default: _cb4b16ff_.
+ 
++*--mark-color*=_HEX_
++	The color of the multi-select mark accent bar on marked entries.
++	See *COLORS*. Default: _cb4b16ff_.
++
+ *--selection-radius*=_INT_
+ 	The border radius of the selection entry. Like border-radius, this is
+ 	subjected to output scaling. A larger value means a rounder corner. 0
+--- a/fuzzel.ini
++++ b/fuzzel.ini
+@@ -64,6 +64,7 @@
+ # selection=eee8d5ff
+ # selection-text=586e75ff
+ # selection-match=cb4b16ff
++# mark=cb4b16ff
+ # counter=93a1a1ff
+ # border=002b36ff
+ 
+--- a/completions/zsh/_fuzzel
++++ b/completions/zsh/_fuzzel
+@@ -47,6 +47,7 @@
+     '(-s --selection-color)'{-s,--selection-color}'[background color of selected item (eee8d5ff)]:selection-color:()' \
+     '(-S --selection-text-color)'{-S,--selection-text-color}'[text color of selected item (586e75ff)]:selection-text-color:()' \
+     '(-M --selection-match-color)'{-M,--selection-match-color}'[color of matched substring of selected item (cb4b16ff)]:match-color:()' \
++    '--mark-color[color of multi-select mark accent bar (cb4b16ff)]:mark-color:()' \
+     '--selection-radius[amount of corner "roundness" for the selected entry (0)]:selection-radius:()' \
+     '--counter-color[color of the match count (93a1a1ff)]:counter-color:()' \
+     '(-B --border-width)'{-B,--border-width}'[width of border, in pixels (1)]:border-width:()' \
+--- a/completions/fish/fuzzel.fish
++++ b/completions/fish/fuzzel.fish
+@@ -55,6 +55,7 @@
+ complete -c fuzzel -x -s s -l selection-color                                                                   -d "background color of selected item (eee8d5ff)"
+ complete -c fuzzel -x -s S -l selection-text-color                                                              -d "text color of selected item (586e75ff)"
+ complete -c fuzzel -x -s M -l selection-match-color                                                             -d "color of matched substring of selected item (cb4b16ff)"
++complete -c fuzzel -x      -l mark-color                                                                            -d "color of multi-select mark accent bar (cb4b16ff)"
+ complete -c fuzzel -x      -l selection-radius                                                                  -d "amount of corner \"roundness\" for the selected entry (0)"
+ complete -c fuzzel -x      -l counter-color                                                                     -d "color of the match count (93a1a1ff)"
+ complete -c fuzzel -x -s B -l border-width                                                                      -d "width of border, in pixels (1)"

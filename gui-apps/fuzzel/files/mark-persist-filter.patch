@@ -1,0 +1,87 @@
+--- a/wayland.c
++++ b/wayland.c
+@@ -617,26 +617,12 @@
+ static void
+ prune_unmatched_marks(struct wayland *wayl)
+ {
+-    if (wayl == NULL || wayl->matches == NULL)
++    if (wayl == NULL)
+         return;
+ 
+     tll_foreach(wayl->marked, it) {
+-        struct application *app = it->item;
+-        if (app == NULL) {
++        if (it->item == NULL)
+             tll_remove(wayl->marked, it);
+-            continue;
+-        }
+-        if (app->mark_pinned ||
+-            matches_has_application(wayl->matches, app))
+-            continue;
+-
+-        app->marked = false;
+-        app->mark_pinned = false;
+-        bool owned = app->mark_owned;
+-        app->mark_owned = false;
+-        tll_remove(wayl->marked, it);
+-        if (owned)
+-            application_destroy(app);
+     }
+ }
+ 
+@@ -3331,14 +3317,13 @@
+         }
+ 
+         if (!app_in_set(old, replaced_old, replaced_old_count)) {
+-            const bool pinned = old->mark_pinned;
+             struct application *match = find_replacement_mark(
+                 old, new_rows, new_count, nth_format, nth_delim);
+             if (match != NULL) {
+                 old->marked = false;
+                 old->mark_pinned = false;
+                 match->marked = true;
+-                match->mark_pinned = pinned;
++                match->mark_pinned = true;
+                 match->mark_owned = false;
+                 retained[retained_count++] = match;
+                 if (old->mark_owned) {
+@@ -3346,35 +3331,33 @@
+                     application_destroy(old);
+                 }
+             } else {
++                old->marked = true;
++                old->mark_pinned = true;
+                 retained[retained_count++] = old;
+             }
+             tll_remove(wayl->marked, it);
+             continue;
+         }
+ 
+-        const bool pinned = old->mark_pinned;
+         struct application *match = find_replacement_mark(
+             old, new_rows, new_count, nth_format, nth_delim);
+         old->marked = false;
+         old->mark_pinned = false;
+         if (match != NULL) {
+             match->marked = true;
+-            match->mark_pinned = pinned;
++            match->mark_pinned = true;
+             match->mark_owned = false;
+             retained[retained_count++] = match;
+             if (old->mark_owned) {
+                 old->mark_owned = false;
+                 application_destroy(old);
+             }
+-        } else if (pinned) {
++        } else {
+             if (!old->mark_owned)
+                 old->mark_owned = true;
+             old->marked = true;
+             old->mark_pinned = true;
+             retained[retained_count++] = old;
+-        } else if (old->mark_owned) {
+-            old->mark_owned = false;
+-            application_destroy(old);
+         }
+         tll_remove(wayl->marked, it);
+     }

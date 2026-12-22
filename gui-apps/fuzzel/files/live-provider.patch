@@ -1,0 +1,1093 @@
+diff --git a/application.c b/application.c
+index ebefcbf..d592e0c 100644
+--- a/application.c
++++ b/application.c
+@@ -384,80 +384,87 @@ applications_init(void)
+ }
+ 
+ void
+-applications_destroy(struct application_list *apps)
++application_destroy(struct application *app)
+ {
+-    if (apps == NULL)
++    if (app == NULL)
+         return;
+ 
+-    for (size_t i = 0; i < apps->count; i++) {
+-        struct application *app = apps->v[i];
+-
+-        free(app->id);
+-        free(app->path);
+-        free(app->exec);
+-        free(app->app_id);
+-        free(app->title);
+-        free(app->title_colors);
+-        if (app->render_title != app->title)
+-            free(app->render_title);
+-        free(app->title_lowercase);
+-        free(app->basename);
+-        free(app->wexec);
+-        free(app->generic_name);
+-        free(app->comment);
+-        free(app->icon.name);
+-
+-        /* Free additional metadata fields */
+-        free(app->desktop_file_path);
+-        free(app->action_id);
+-        free(app->original_name);
+-        free(app->localized_name);
+-        free(app->action_name);
+-        free(app->localized_action_name);
+-        free(app->original_generic_name);
+-        free(app->localized_generic_name);
+-
+-        tll_free_and_free(app->keywords, free);
+-        tll_free_and_free(app->categories, free);
+-
+-        free(app->dmenu_input);
+-        free(app->dmenu_match_nth);
+-
+-        switch (app->icon.type) {
+-        case ICON_NONE:
+-            break;
+-
+-        case ICON_PNG:
+-            if (app->icon.png != NULL) {
++    free(app->id);
++    free(app->path);
++    free(app->exec);
++    free(app->app_id);
++    free(app->title);
++    free(app->title_colors);
++    if (app->render_title != app->title)
++        free(app->render_title);
++    free(app->title_lowercase);
++    free(app->basename);
++    free(app->wexec);
++    free(app->generic_name);
++    free(app->comment);
++    free(app->icon.name);
++
++    /* Free additional metadata fields */
++    free(app->desktop_file_path);
++    free(app->action_id);
++    free(app->original_name);
++    free(app->localized_name);
++    free(app->action_name);
++    free(app->localized_action_name);
++    free(app->original_generic_name);
++    free(app->localized_generic_name);
++
++    tll_free_and_free(app->keywords, free);
++    tll_free_and_free(app->categories, free);
++
++    free(app->dmenu_input);
++    free(app->dmenu_match_nth);
++
++    switch (app->icon.type) {
++    case ICON_NONE:
++        break;
++
++    case ICON_PNG:
++        if (app->icon.png != NULL) {
+ #if defined(FUZZEL_ENABLE_PNG_LIBPNG)
+-                free(pixman_image_get_data(app->icon.png));
+-                pixman_image_unref(app->icon.png);
++            free(pixman_image_get_data(app->icon.png));
++            pixman_image_unref(app->icon.png);
+ #endif
+-            }
+-            break;
++        }
++        break;
+ 
+-        case ICON_SVG:
+-            if (app->icon.svg != NULL) {
++    case ICON_SVG:
++        if (app->icon.svg != NULL) {
+ #if defined(FUZZEL_ENABLE_SVG_LIBRSVG)
+-                g_object_unref(app->icon.svg);
++            g_object_unref(app->icon.svg);
+ #elif defined(FUZZEL_ENABLE_SVG_NANOSVG)
+-                nsvgDelete(app->icon.svg);
++            nsvgDelete(app->icon.svg);
+ #endif
+-            }
+-            break;
+         }
++        break;
++    }
+ 
+-        tll_foreach(app->icon.rasterized, it) {
+-            struct rasterized *rast = &it->item;
+-            free(pixman_image_get_data(rast->pix));
+-            pixman_image_unref(rast->pix);
+-            tll_remove(app->icon.rasterized, it);
+-        }
+-        free(app->icon.path);
++    tll_foreach(app->icon.rasterized, it) {
++        struct rasterized *rast = &it->item;
++        free(pixman_image_get_data(rast->pix));
++        pixman_image_unref(rast->pix);
++        tll_remove(app->icon.rasterized, it);
++    }
++    free(app->icon.path);
+ 
+-        fcft_text_run_destroy(app->shaped);
+-        fcft_text_run_destroy(app->shaped_bold);
+-        free(app);
++    fcft_text_run_destroy(app->shaped);
++    fcft_text_run_destroy(app->shaped_bold);
++    free(app);
++}
++
++void
++applications_destroy(struct application_list *apps)
++{
++    if (apps == NULL)
++        return;
++
++    for (size_t i = 0; i < apps->count; i++) {
++        application_destroy(apps->v[i]);
+     }
+ 
+     mtx_destroy(&apps->lock);
+diff --git a/application.h b/application.h
+index 9f3c8ec..7651ea9 100644
+--- a/application.h
++++ b/application.h
+@@ -113,6 +113,7 @@ struct application {
+     bool startup_notify;
+     bool multi_select; /* entry allows multi-select in dmenu mode */
+     bool marked;       /* currently marked for multi-select */
++    bool live_provider; /* row supplied by the live dmenu provider */
+     unsigned count;
+     struct fcft_text_run *shaped;
+     struct fcft_text_run *shaped_bold;
+@@ -137,4 +138,5 @@ struct application_list {
+ 
+ struct application_list *applications_init(void);
+ void applications_destroy(struct application_list *apps);
++void application_destroy(struct application *app);
+ void applications_flush_text_run_cache(struct application_list *apps);
+diff --git a/dmenu.c b/dmenu.c
+index 5b04a20..d53ed7c 100644
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -67,6 +67,138 @@ parse_dmenu_colors(const char *spec, size_t spec_len, size_t title_len)
+     return colors;
+ }
+ 
++static struct application *
++dmenu_parse_line(char *line, size_t entry_len, size_t app_idx,
++                 const char *with_nth_format, const char *match_nth_format,
++                 char nth_delim)
++{
++    char *icon_name = NULL;
++    char *style_spec = NULL;
++    size_t style_spec_len = 0;
++    bool multi_select = false;
++    const char *extra = memchr(line, '\0', entry_len);
++    const char *line_end = line + entry_len;
++
++    while (extra != NULL) {
++        const char *next = memchr(extra + 1, '\0', line_end - (extra + 1));
++        const size_t extra_len =
++            (next != NULL ? next : line_end) - extra;
++
++        if (extra_len > 6 && memcmp(extra, "\0icon\x1f", 6) == 0)
++            icon_name = xstrndup(extra + 6, extra_len - 6);
++        else if (extra_len > 7 && memcmp(extra, "\0style\x1f", 7) == 0) {
++            style_spec_len = extra_len - 7;
++            style_spec = xstrndup(extra + 7, style_spec_len);
++        } else if (extra_len > 7 && memcmp(extra, "\0multi\x1f", 7) == 0) {
++            multi_select = extra_len == 8 && extra[7] == '1';
++        }
++        extra = next;
++    }
++
++    LOG_DBG("%s (icon=%s)", line, icon_name);
++
++    char32_t *wline = ambstoc32(line);
++    if (wline == NULL) {
++        free(icon_name);
++        free(style_spec);
++        return NULL;
++    }
++
++    char32_t *title = with_nth_format == NULL
++        ? xc32dup(wline)
++        : nth_column(wline, nth_delim, with_nth_format);
++
++    size_t title_lines = 1;
++    const size_t title_char_len = c32len(title);
++    for (size_t i = 0; i < title_char_len; i++) {
++        if (title[i] == U'\x1e')
++            title[i] = U'\n';
++        if (title[i] == U'\n')
++            title_lines++;
++    }
++
++    uint32_t *title_colors = style_spec != NULL
++        ? parse_dmenu_colors(style_spec, style_spec_len, c32len(title))
++        : NULL;
++    free(style_spec);
++
++    char32_t *lowercase = xc32dup(title);
++    for (size_t i = 0; i < c32len(lowercase); i++)
++        lowercase[i] = toc32lower(lowercase[i]);
++
++    char32_t *match_nth = match_nth_format != NULL
++        ? nth_column(wline, nth_delim, match_nth_format)
++        : NULL;
++
++    if (match_nth != NULL) {
++        for (size_t i = 0; i < c32len(match_nth); i++)
++            match_nth[i] = toc32lower(match_nth[i]);
++    }
++
++    struct application *app = xmalloc(sizeof(*app));
++    *app = (struct application){
++        .index = app_idx,
++        .dmenu_input = wline,
++        .dmenu_match_nth = match_nth,
++        .dmenu_match_nth_len = match_nth != NULL ? c32len(match_nth) : 0,
++        .title = title,
++        .title_lines = title_lines,
++        .title_colors = title_colors,
++        .title_lowercase = lowercase,
++        .title_len = c32len(lowercase),
++        .icon = {.name = icon_name},
++        .visible = true,
++        .multi_select = multi_select,
++        .marked = false,
++    };
++    return app;
++}
++
++struct application **
++dmenu_parse_dynamic(const char *data, size_t len,
++                    const char *with_nth_format,
++                    const char *match_nth_format,
++                    char nth_delim, size_t *out_count)
++{
++    *out_count = 0;
++    if (len == 0)
++        return NULL;
++
++    char *buffer = xmalloc(len + 1);
++    memcpy(buffer, data, len);
++    buffer[len] = '\0';
++
++    struct application **result = NULL;
++    size_t count = 0;
++    size_t cap = 0;
++    size_t pos = 0;
++    while (pos < len) {
++        char *nl = memchr(buffer + pos, '\n', len - pos);
++        const size_t line_len = nl != NULL
++            ? (size_t)(nl - (buffer + pos))
++            : len - pos;
++        if (line_len > 0) {
++            buffer[pos + line_len] = '\0';
++            struct application *app =
++                dmenu_parse_line(buffer + pos, line_len, count,
++                                 with_nth_format, match_nth_format, nth_delim);
++            if (app != NULL) {
++                app->live_provider = true;
++                if (count == cap) {
++                    cap = cap == 0 ? 32 : cap * 2;
++                    result = xreallocarray(result, cap, sizeof(result[0]));
++                }
++                result[count++] = app;
++            }
++        }
++        pos += line_len + (nl != NULL ? 1 : 0);
++    }
++
++    free(buffer);
++    *out_count = count;
++    return result;
++}
++
+ void
+ dmenu_load_entries(struct application_list *applications, char delim,
+                    const char *with_nth_format, const char *match_nth_format,
+@@ -169,53 +301,9 @@ dmenu_load_entries(struct application_list *applications, char delim,
+             const size_t entry_len = delim_at - buffer;
+             *delim_at = '\0';
+ 
+-            /*
+-             * Support Rofi’s extended dmenu protocol. One can specify
+-             * an icon by appending ‘\0icon\x1f<icon-name>’ to the
+-             * entry:
+-             *
+-             *  “hello world\0icon\x1ffirefox”
+-             *
+-             * We also support fallback icons using comma-separated values.
+-             * When the primary icon is not found, subsequent icons in the
+-             * list will be tried until one is successfully loaded:
+-             *
+-             *  “hello world\0icon\x1ffirefox,web-browser,application-x-executable”
+-             */
+-            char *icon_name = NULL;
+-            char *style_spec = NULL;
+-            size_t style_spec_len = 0;
+-            bool multi_select = false;
+-            const char *extra = memchr(buffer, '\0', entry_len);
+-
+-            while (extra != NULL) {
+-                const char *next = memchr(
+-                    extra + 1, '\0', delim_at - (extra + 1));
+-                const size_t extra_len =
+-                    (next != NULL ? next : delim_at) - extra;
+-
+-                /*
+-                 * 'extra' starts with a NUL byte and ends at the next NUL
+-                 * (or the line delimiter). Supported keys:
+-                 *
+-                 *   "\0icon\x1f<names>"
+-                 *   "\0style\x1f<start-end:RRGGBB,...>"
+-                 *   "\0multi\x1f1"
+-                 */
+-                if (extra_len > 6 && memcmp(extra, "\0icon\x1f", 6) == 0)
+-                    icon_name = xstrndup(extra + 6, extra_len - 6);
+-                else if (extra_len > 7 && memcmp(extra, "\0style\x1f", 7) == 0) {
+-                    style_spec_len = extra_len - 7;
+-                    style_spec = xstrndup(extra + 7, style_spec_len);
+-                } else if (extra_len > 7 && memcmp(extra, "\0multi\x1f", 7) == 0) {
+-                    multi_select = extra_len == 8 && extra[7] == '1';
+-                }
+-                extra = next;
+-            }
+-
+-            LOG_DBG("%s (icon=%s)", buffer, icon_name);
+-
+-            char32_t *wline = ambstoc32(buffer);
++            struct application *app =
++                dmenu_parse_line(buffer, entry_len, app_idx,
++                                 with_nth_format, match_nth_format, nth_delim);
+ 
+             /* Consume entry from input buffer */
+             const size_t consume = delim_at + 1 - buffer;
+@@ -227,73 +315,13 @@ dmenu_load_entries(struct application_list *applications, char delim,
+             /*
+              * Every delimited chunk of stdin -- valid or not -- occupies one
+              * ordinal position in the original input, and --index promises
+-             * to return that original position. The counter must therefore
+-             * advance here even when the entry itself is dropped for being
+-             * unusable (e.g. invalid multibyte data, such as an upstream
+-             * producer truncating a line mid UTF-8 sequence). Skipping the
+-             * increment on this path silently shifts the index of every
+-             * subsequent entry by one for each dropped entry, so an
+-             * unrelated later item gets selected/executed instead of the
+-             * one the user actually picked.
++             * to return that original position. Advance the counter even when
++             * the entry itself is dropped.
+              */
+-            if (wline == NULL) {
+-                free(icon_name);
+-                free(style_spec);
+-                app_idx++;
+-                continue;
+-            }
+-
+-            char32_t *title = with_nth_format == NULL
+-                ? xc32dup(wline)
+-                : nth_column(wline, nth_delim, with_nth_format);
+-
+-            /* RS (0x1e) is the in-line newline marker for newline-delimited
+-             * dmenu streams; real newlines work with --dmenu0. */
+-            size_t title_lines = 1;
+-            const size_t title_char_len = c32len(title);
+-            for (size_t i = 0; i < title_char_len; i++) {
+-                if (title[i] == U'\x1e')
+-                    title[i] = U'\n';
+-                if (title[i] == U'\n')
+-                    title_lines++;
+-            }
+-
+-            uint32_t *title_colors = style_spec != NULL
+-                ? parse_dmenu_colors(style_spec, style_spec_len, c32len(title))
+-                : NULL;
+-            free(style_spec);
+-
+-            char32_t *lowercase = xc32dup(title);
+-            for (size_t i = 0; i < c32len(lowercase); i++)
+-                lowercase[i] = toc32lower(lowercase[i]);
+-
+-            char32_t *match_nth = match_nth_format != NULL
+-                ? nth_column(wline, nth_delim, match_nth_format)
+-                : NULL;
+-
+-            if (match_nth != NULL) {
+-                for (size_t i = 0; i < c32len(match_nth); i++)
+-                    match_nth[i] = toc32lower(match_nth[i]);
++            app_idx++;
++            if (app != NULL) {
++                tll_push_back(entries, app);
+             }
+-
+-            struct application *app = xmalloc(sizeof(*app));
+-            *app = (struct application){
+-                .index = app_idx++,
+-                .dmenu_input = wline,
+-                .dmenu_match_nth = match_nth,
+-                .dmenu_match_nth_len = match_nth != NULL ? c32len(match_nth) : 0,
+-                .title = title,
+-                .title_lines = title_lines,
+-                .title_colors = title_colors,
+-                .title_lowercase = lowercase,
+-                .title_len = c32len(lowercase),
+-                .icon = {.name = icon_name},
+-                .visible = true,
+-                .multi_select = multi_select,
+-                .marked = false,
+-            };
+-
+-            tll_push_back(entries, app);
+         }
+ 
+         if (event_fd >= 0) {
+@@ -368,6 +396,27 @@ dmenu_action_event(const struct application *app, size_t custom_idx,
+     free(text);
+ }
+ 
++void
++dmenu_live_action_event(const struct application *app, const char *action_id,
++                        const char *nth_format, char nth_delim)
++{
++    char *text = NULL;
++    if (app != NULL) {
++        const char32_t *output = app->dmenu_input;
++        char32_t *column_output = NULL;
++        if (nth_format != NULL) {
++            column_output = nth_column(output, nth_delim, nth_format);
++            output = column_output;
++        }
++        text = ac32tombs(output);
++        free(column_output);
++    }
++
++    printf("%caction\t%s\t%s\n", 0x1f, action_id, text != NULL ? text : "");
++    fflush(stdout);
++    free(text);
++}
++
+ bool
+ dmenu_execute(const struct application *app, ssize_t index,
+               const struct prompt *prompt, enum dmenu_mode format,
+diff --git a/dmenu.h b/dmenu.h
+index e3156cc..1d20282 100644
+--- a/dmenu.h
++++ b/dmenu.h
+@@ -21,6 +21,15 @@ void dmenu_action_event(
+     const struct application *app, size_t custom_idx,
+     const char *nth_format, char nth_delim);
+ 
++struct application **dmenu_parse_dynamic(
++    const char *data, size_t len,
++    const char *with_nth_format, const char *match_nth_format,
++    char nth_delim, size_t *out_count);
++
++void dmenu_live_action_event(
++    const struct application *app, const char *action_id,
++    const char *nth_format, char nth_delim);
++
+ void dmenu_try_icon_list(
+     struct application_list *applications,
+     icon_theme_list_t themes, int icon_size);
+diff --git a/main.c b/main.c
+index 0798a25..eed984c 100644
+--- a/main.c
++++ b/main.c
+@@ -64,6 +64,13 @@ struct context {
+ 
+     int event_fd;
+     int dmenu_abort_fd;
++    int live_control_fd;
++
++    char *live_control_buf;
++    size_t live_control_size;
++    size_t live_control_cap;
++    bool live_control_payload;
++    size_t live_control_payload_len;
+ 
+     struct {
+         struct {
+@@ -712,6 +719,7 @@ process_event(struct context *ctx, enum event_type event)
+ 
+         if (conf->match_counter ||
+             event == EVENT_APPS_ALL_LOADED ||
++            getenv("FUZZEL_OMNI_LIVE_PROVIDER") != NULL ||
+             match_count < matches_per_page)
+         {
+             /*
+@@ -823,6 +831,162 @@ fdm_apps_populated(struct fdm *fdm, int fd, int events, void *data)
+     return true;
+ }
+ 
++static void
++context_set_live_rows(struct context *ctx, const char *data, size_t len,
++                      bool active)
++{
++    size_t new_count = 0;
++    struct application **new_rows = NULL;
++    if (active) {
++        new_rows = dmenu_parse_dynamic(
++            data, len,
++            ctx->conf->dmenu.with_nth_format,
++            ctx->conf->dmenu.match_nth_format,
++            ctx->conf->dmenu.nth_delim,
++            &new_count);
++    }
++
++    size_t static_count = 0;
++    size_t old_dynamic_count = 0;
++    mtx_lock(&ctx->apps->lock);
++    for (size_t i = 0; i < ctx->apps->count; i++) {
++        if (ctx->apps->v[i]->live_provider)
++            old_dynamic_count++;
++        else
++            static_count++;
++    }
++
++    struct application **old_dynamic =
++        old_dynamic_count > 0
++        ? xmalloc(old_dynamic_count * sizeof(old_dynamic[0]))
++        : NULL;
++    struct application **merged =
++        (static_count + new_count) > 0
++        ? xmalloc((static_count + new_count) * sizeof(merged[0]))
++        : NULL;
++
++    size_t s = 0;
++    size_t d = 0;
++    for (size_t i = 0; i < ctx->apps->count; i++) {
++        if (ctx->apps->v[i]->live_provider)
++            old_dynamic[d++] = ctx->apps->v[i];
++        else
++            merged[s++] = ctx->apps->v[i];
++    }
++    for (size_t i = 0; i < new_count; i++)
++        merged[s++] = new_rows[i];
++
++    free(ctx->apps->v);
++    ctx->apps->v = merged;
++    ctx->apps->count = static_count + new_count;
++    ctx->apps->visible_count = static_count + new_count;
++    mtx_unlock(&ctx->apps->lock);
++
++    free(new_rows);
++
++    matches_set_applications(ctx->matches, ctx->apps);
++    matches_set_live_provider(ctx->matches, active);
++    wayl_live_clear_marks(ctx->wayl);
++    matches_update_no_delay(ctx->matches);
++    matches_selected_set(ctx->matches, 0);
++    wayl_refresh(ctx->wayl);
++
++    for (size_t i = 0; i < old_dynamic_count; i++)
++        application_destroy(old_dynamic[i]);
++    free(old_dynamic);
++}
++
++static bool
++fdm_live_control(struct fdm *fdm, int fd, int events, void *data)
++{
++    struct context *ctx = data;
++
++    while (true) {
++        if (ctx->live_control_size == ctx->live_control_cap) {
++            ctx->live_control_cap =
++                ctx->live_control_cap == 0 ? 4096 : ctx->live_control_cap * 2;
++            ctx->live_control_buf = xreallocarray(
++                ctx->live_control_buf, ctx->live_control_cap, 1);
++        }
++        ssize_t n = read(
++            fd, ctx->live_control_buf + ctx->live_control_size,
++            ctx->live_control_cap - ctx->live_control_size);
++        if (n > 0) {
++            ctx->live_control_size += n;
++            continue;
++        }
++        if (n == 0) {
++            LOG_DBG("live control channel closed");
++            ctx->live_control_fd = -1;
++            fdm_del(fdm, fd);
++            return true;
++        }
++        if (errno == EAGAIN || errno == EWOULDBLOCK)
++            break;
++        if (errno == EINTR)
++            continue;
++        LOG_ERRNO("failed to read live control channel");
++        return false;
++    }
++
++    while (true) {
++        if (ctx->live_control_payload) {
++            if (ctx->live_control_size < ctx->live_control_payload_len)
++                break;
++            context_set_live_rows(
++                ctx, ctx->live_control_buf,
++                ctx->live_control_payload_len, true);
++            memmove(
++                ctx->live_control_buf,
++                ctx->live_control_buf + ctx->live_control_payload_len,
++                ctx->live_control_size - ctx->live_control_payload_len);
++            ctx->live_control_size -= ctx->live_control_payload_len;
++            ctx->live_control_payload = false;
++            continue;
++        }
++
++        char *newline = memchr(
++            ctx->live_control_buf, '\n', ctx->live_control_size);
++        if (newline == NULL)
++            break;
++
++        const size_t line_len = newline - ctx->live_control_buf;
++        char *line = xstrndup(ctx->live_control_buf, line_len);
++        const size_t consume = line_len + 1;
++        memmove(
++            ctx->live_control_buf,
++            ctx->live_control_buf + consume,
++            ctx->live_control_size - consume);
++        ctx->live_control_size -= consume;
++
++        if (strcmp(line, "C") == 0) {
++            context_set_live_rows(ctx, NULL, 0, false);
++        } else if (strcmp(line, "B") == 0) {
++            wayl_live_clear_bindings(ctx->wayl);
++        } else if (line[0] == 'A' && line[1] == ' ') {
++            char *action_id = line + 2;
++            char *space = strchr(action_id, ' ');
++            if (space != NULL) {
++                *space = '\0';
++                wayl_live_add_binding(ctx->wayl, action_id, space + 1);
++            }
++        } else if (line[0] == 'R' && line[1] == ' ') {
++            char *endptr = NULL;
++            unsigned long payload_len =
++                strtoul(line + 2, &endptr, 10);
++            if (endptr != line + 2 && *endptr == '\0') {
++                ctx->live_control_payload = true;
++                ctx->live_control_payload_len = payload_len;
++            }
++        } else if (line[0] != '\0') {
++            LOG_WARN("unknown live control command: %s", line);
++        }
++        free(line);
++    }
++
++    return true;
++}
++
+ int
+ main(int argc, char *const *argv)
+ {
+@@ -2360,6 +2524,7 @@ main(int argc, char *const *argv)
+         .select_initial_idx = select_idx,
+         .event_fd = -1,
+         .dmenu_abort_fd = dmenu_abort_fd,
++        .live_control_fd = -1,
+     };
+ 
+     if ((kb_manager = kb_manager_new()) == NULL)
+@@ -2386,6 +2551,24 @@ main(int argc, char *const *argv)
+     if (!fdm_add(fdm, event_pipe[0], EPOLLIN, &fdm_apps_populated, &ctx))
+         goto out;
+ 
++    const char *live_control_fd_env = getenv("FUZZEL_OMNI_CONTROL_FD");
++    if (live_control_fd_env != NULL) {
++        char *endptr = NULL;
++        long fd = strtol(live_control_fd_env, &endptr, 10);
++        if (endptr != live_control_fd_env && *endptr == '\0' && fd >= 0) {
++            if (fcntl((int)fd, F_SETFL, O_NONBLOCK) < 0)
++                LOG_ERRNO("failed to set live control FD non-blocking");
++            if (!fdm_add(fdm, (int)fd, EPOLLIN,
++                         &fdm_live_control, &ctx))
++            {
++                LOG_ERR("failed to register live control FD with FDM");
++                close((int)fd);
++                goto out;
++            }
++            ctx.live_control_fd = (int)fd;
++        }
++    }
++
+     if (thrd_create(&app_thread_id, &populate_apps, &ctx) != thrd_success) {
+         LOG_ERR("failed to create thread");
+         goto out;
+@@ -2441,6 +2624,13 @@ out:
+     if (dmenu_abort_fd >= 0)
+         close(dmenu_abort_fd);
+ 
++    if (ctx.live_control_fd >= 0) {
++        fdm_del(fdm, ctx.live_control_fd);
++        ctx.live_control_fd = -1;
++    }
++    free(ctx.live_control_buf);
++    ctx.live_control_buf = NULL;
++
+     mtx_destroy(&icon_lock);
+ 
+     shm_fini();
+diff --git a/match.c b/match.c
+index baca5be..5864935 100644
+--- a/match.c
++++ b/match.c
+@@ -55,6 +55,7 @@ struct matches {
+     struct match *matches;
+     _Atomic size_t match_count;  /* Number of matched applications */
+     size_t matches_size;         /* Number of elements in 'matches' */
++    bool live_provider_active;   /* Show live provider rows unfiltered */
+ 
+     size_t page_count;
+     size_t selected;
+@@ -589,7 +590,6 @@ matches_set_applications(struct matches *matches,
+     mtx_lock(&applications->lock);
+ 
+     assert(matches->matches == NULL || matches->matches_size > 0);
+-    assert(applications->count >= matches->matches_size);
+ 
+     matches->applications = applications;
+ 
+@@ -598,19 +598,32 @@ matches_set_applications(struct matches *matches,
+         return;
+     }
+ 
+-    matches->matches = xreallocarray(
+-        matches->matches, applications->count, sizeof(matches->matches[0]));
+-
+     const size_t old_size = matches->matches_size;
+     const size_t diff = applications->count - old_size;
+-
+-    memset(&matches->matches[old_size], 0, diff * sizeof(matches->matches[0]));
++    if (applications->count == 0) {
++        free(matches->matches);
++        matches->matches = NULL;
++    } else {
++        matches->matches = xreallocarray(
++            matches->matches, applications->count,
++            sizeof(matches->matches[0]));
++        if (applications->count > old_size) {
++            memset(&matches->matches[old_size], 0,
++                   diff * sizeof(matches->matches[0]));
++        }
++    }
+ 
+     matches->matches_size = applications->count;
+     mtx_unlock(&applications->lock);
+     matches_icons_loaded(matches);
+ }
+ 
++void
++matches_set_live_provider(struct matches *matches, bool active)
++{
++    matches->live_provider_active = active;
++}
++
+ void
+ matches_icons_loaded(struct matches *matches)
+ {
+@@ -1609,6 +1622,33 @@ matches_update_internal(struct matches *matches, bool incremental)
+ 
+     const char32_t *ptext = prompt_text(matches->prompt);
+ 
++    if (matches->live_provider_active) {
++        matches->match_count = 0;
++        for (size_t i = 0; i < matches->applications->count; i++) {
++            struct application *app = matches->applications->v[i];
++            if (!app->visible || !app->live_provider)
++                continue;
++
++            free(matches->matches[matches->match_count].pos);
++            matches->matches[matches->match_count++] = (struct match){
++                .matched_type = MATCHED_NONE,
++                .application = app,
++                .pos = NULL,
++                .pos_count = 0,
++                .word_boundary = false,
++            };
++        }
++
++        if (matches->selected >= matches->match_count && matches->selected > 0)
++            matches->selected = matches->match_count - 1;
++
++        matches->page_count = matches->max_matches_per_page > 0
++            ? ((matches->match_count + (matches->max_matches_per_page - 1)) /
++               matches->max_matches_per_page)
++            : 1;
++        goto unlock_and_return;
++    }
++
+     size_t min_query_length = 2;
+     const char *env_min_query_length = getenv("FUZZEL_MIN_QUERY_LENGTH");
+     if (env_min_query_length != NULL) {
+diff --git a/match.h b/match.h
+index a347d38..ee18d3e 100644
+--- a/match.h
++++ b/match.h
+@@ -42,6 +42,7 @@ void matches_destroy(struct matches *matches);
+ void matches_set_wayland(struct matches *matches, struct wayland *wayl);
+ void matches_set_applications(
+     struct matches *matches, struct application_list *applications);
++void matches_set_live_provider(struct matches *matches, bool active);
+ void matches_all_applications_loaded_event(struct matches *matches);
+ bool matches_all_applications_loaded(const struct matches *matches);
+ size_t matches_application_count(const struct matches *matches);
+diff --git a/wayland.c b/wayland.c
+index 660b2f3..08294ee 100644
+--- a/wayland.c
++++ b/wayland.c
+@@ -8,6 +8,7 @@
+ #include <poll.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <unistd.h>
+ #include <wctype.h>
+ 
+@@ -124,6 +125,15 @@ struct monitor {
+     enum fcft_subpixel subpixel;
+ };
+ 
++struct live_binding {
++    char *action_id;
++    xkb_keysym_t sym;
++    bool ctrl;
++    bool alt;
++    bool shift;
++    bool super;
++};
++
+ struct wayland {
+     const struct config *conf;
+     struct fdm *fdm;
+@@ -211,6 +221,10 @@ struct wayland {
+ 
+     struct buffer_chain *chain;
+     tll(struct application *) marked;
++    tll(struct live_binding) live_bindings;
++
++    bool live_provider;
++    char *last_prompt_event;
+ 
+     bool shm_have_abgr161616;
+     bool shm_have_xbgr161616;
+@@ -858,7 +872,9 @@ execute_binding(struct seat *seat, const struct key_binding *binding, bool *refr
+              * begins with a query prefix enabled by the frontend. */
+             bool accept_query = false;
+             const char *prefixes = getenv("FUZZEL_DMENU_ACCEPT_PREFIXES");
+-            if (prefixes != NULL && prefixes[0] != '\0') {
++            if (!wayl->live_provider &&
++                prefixes != NULL && prefixes[0] != '\0')
++            {
+                 char *prompt = ac32tombs(prompt_text(wayl->prompt));
+                 if (prompt != NULL) {
+                     char *copy = xstrdup(prefixes);
+@@ -995,6 +1011,112 @@ execute_binding(struct seat *seat, const struct key_binding *binding, bool *refr
+     return false;
+ }
+ 
++void
++wayl_live_clear_bindings(struct wayland *wayl)
++{
++    if (wayl == NULL)
++        return;
++
++    tll_foreach(wayl->live_bindings, it) {
++        free(it->item.action_id);
++        tll_remove(wayl->live_bindings, it);
++    }
++}
++
++void
++wayl_live_add_binding(struct wayland *wayl, const char *action_id,
++                      const char *key_spec)
++{
++    if (wayl == NULL || action_id == NULL || key_spec == NULL)
++        return;
++
++    char *copy = xstrdup(key_spec);
++    char *saveptr = NULL;
++    char *token = strtok_r(copy, "+", &saveptr);
++    char *next = NULL;
++    bool ctrl = false;
++    bool alt = false;
++    bool shift = false;
++    bool super = false;
++    xkb_keysym_t sym = XKB_KEY_NoSymbol;
++
++    while (token != NULL) {
++        next = strtok_r(NULL, "+", &saveptr);
++        if (next == NULL) {
++            if (strlen(token) == 1)
++                sym = (xkb_keysym_t)(unsigned char)token[0];
++            else
++                sym = xkb_keysym_from_name(token, XKB_KEYSYM_NO_FLAGS);
++            break;
++        }
++        if (strcasecmp(token, "Control") == 0 ||
++            strcasecmp(token, "Ctrl") == 0)
++            ctrl = true;
++        else if (strcasecmp(token, "Alt") == 0 ||
++                 strcasecmp(token, "Mod1") == 0)
++            alt = true;
++        else if (strcasecmp(token, "Shift") == 0)
++            shift = true;
++        else if (strcasecmp(token, "Super") == 0 ||
++                 strcasecmp(token, "Mod4") == 0 ||
++                 strcasecmp(token, "Logo") == 0)
++            super = true;
++        token = next;
++    }
++    free(copy);
++
++    if (sym == XKB_KEY_NoSymbol) {
++        LOG_WARN("live provider: invalid key spec: %s", key_spec);
++        return;
++    }
++
++    tll_push_back(wayl->live_bindings, ((struct live_binding){
++        .action_id = xstrdup(action_id),
++        .sym = sym,
++        .ctrl = ctrl,
++        .alt = alt,
++        .shift = shift,
++        .super = super,
++    }));
++}
++
++static bool
++wayl_live_handle_key(struct wayland *wayl, struct seat *seat,
++                     xkb_keysym_t sym)
++{
++    if (tll_length(wayl->live_bindings) == 0)
++        return false;
++
++    const bool ctrl = xkb_state_mod_name_is_active(
++        seat->kbd.xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE);
++    const bool shift = xkb_state_mod_name_is_active(
++        seat->kbd.xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE);
++    const bool alt = xkb_state_mod_name_is_active(
++        seat->kbd.xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE);
++    const bool super = xkb_state_mod_name_is_active(
++        seat->kbd.xkb_state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE);
++
++    tll_foreach(wayl->live_bindings, it) {
++        const struct live_binding *binding = &it->item;
++        if (binding->sym != sym || binding->ctrl != ctrl ||
++            binding->alt != alt || binding->shift != shift ||
++            binding->super != super)
++        {
++            continue;
++        }
++
++        const struct match *match = matches_get_match(wayl->matches);
++        const struct application *app =
++            match != NULL ? match->application : NULL;
++        dmenu_live_action_event(
++            app, binding->action_id,
++            wayl->conf->dmenu.accept_nth_format,
++            wayl->conf->dmenu.nth_delim);
++        return true;
++    }
++    return false;
++}
++
+ static void
+ keyboard_key(void *data, struct wl_keyboard *wl_keyboard, uint32_t serial,
+              uint32_t time, uint32_t key, uint32_t state)
+@@ -1041,6 +1163,12 @@ keyboard_key(void *data, struct wl_keyboard *wl_keyboard, uint32_t serial,
+     mods &= ~locked;
+     consumed &= ~locked;
+ 
++    if (wayl->live_provider && wayl->conf->dmenu.enabled &&
++        wayl_live_handle_key(wayl, seat, sym))
++    {
++        goto maybe_repeat;
++    }
++
+     const xkb_layout_index_t layout_idx =
+         xkb_state_key_get_layout(seat->kbd.xkb_state, key);
+ 
+@@ -2931,6 +3059,19 @@ frame_callback(void *data, struct wl_callback *wl_callback, uint32_t callback_da
+         wayl_refresh(wayl);
+ }
+ 
++void
++wayl_live_clear_marks(struct wayland *wayl)
++{
++    if (wayl == NULL)
++        return;
++
++    tll_foreach(wayl->marked, it) {
++        if (it->item != NULL)
++            it->item->marked = false;
++        tll_remove(wayl->marked, it);
++    }
++}
++
+ void
+ wayl_refresh(struct wayland *wayl)
+ {
+@@ -2940,6 +3081,21 @@ wayl_refresh(struct wayland *wayl)
+     if (!wayl->ready_to_display)
+         return;
+ 
++    if (wayl->live_provider) {
++        char *text = ac32tombs(prompt_text(wayl->prompt));
++        if (text != NULL) {
++            if (wayl->last_prompt_event == NULL ||
++                strcmp(wayl->last_prompt_event, text) != 0)
++            {
++                free(wayl->last_prompt_event);
++                wayl->last_prompt_event = xstrdup(text);
++                printf("%cprompt\t%s\n", 0x1f, text);
++                fflush(stdout);
++            }
++            free(text);
++        }
++    }
++
+     if (wayl->frame_cb != NULL) {
+         wayl->need_refresh = true;
+         return;
+@@ -3318,6 +3474,7 @@ wayl_init(const struct config *conf, struct fdm *fdm,
+             .cb = font_reloaded_cb,
+             .data = data,
+         },
++        .live_provider = getenv("FUZZEL_OMNI_LIVE_PROVIDER") != NULL,
+     };
+ 
+     parse_font_spec(conf->font, &wayl->font_count, &wayl->fonts);
+@@ -3519,6 +3676,12 @@ wayl_destroy(struct wayland *wayl)
+     tll_free(wayl->monitors);
+     tll_free(wayl->marked);
+ 
++    tll_foreach(wayl->live_bindings, it) {
++        free(it->item.action_id);
++        tll_remove(wayl->live_bindings, it);
++    }
++    free(wayl->last_prompt_event);
++
+     free(wayl->preedit.text);
+     wayl->preedit.text = NULL;
+ 
+diff --git a/wayland.h b/wayland.h
+index 58e15a1..acaad60 100644
+--- a/wayland.h
++++ b/wayland.h
+@@ -117,6 +117,10 @@ void wayl_ready_to_display(struct wayland *wayl);
+ 
+ int wayl_exit_code(const struct wayland *wayl);
+ bool wayl_update_cache(const struct wayland *wayl);
++void wayl_live_clear_bindings(struct wayland *wayl);
++void wayl_live_add_binding(
++    struct wayland *wayl, const char *action_id, const char *key_spec);
++void wayl_live_clear_marks(struct wayland *wayland);
+ 
+ void wayl_clipboard_data(struct wayland *wayl, char *data, size_t size);
+ void wayl_clipboard_done(struct wayland *wayl);

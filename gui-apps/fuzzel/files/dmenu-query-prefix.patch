@@ -1,0 +1,48 @@
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -343,7 +343,7 @@
+             : prompt_text(prompt);
+ 
+         char32_t *column_output = NULL;
+-        if (nth_format != NULL) {
++        if (app != NULL && nth_format != NULL) {
+             column_output = nth_column(output, nth_delim, nth_format);
+             output = column_output;
+         }
+--- a/wayland.c
++++ b/wayland.c
+@@ -844,8 +844,32 @@
+         const bool only_match = wayl->conf->dmenu.only_match;
+ 
+         if (!have_marked && dmenu_enabled && only_match && match_count == 0) {
+-            /* --only-match, and no matches -> do nothing */
+-            return true;
++            /* --only-match, and no matches -> do nothing, unless the prompt
++             * begins with a query prefix enabled by the frontend. */
++            bool accept_query = false;
++            const char *prefixes = getenv("FUZZEL_DMENU_ACCEPT_PREFIXES");
++            if (prefixes != NULL && prefixes[0] != '\0') {
++                char *prompt = ac32tombs(prompt_text(wayl->prompt));
++                if (prompt != NULL) {
++                    char *copy = xstrdup(prefixes);
++                    char *saveptr = NULL;
++                    for (char *prefix = strtok_r(copy, ",", &saveptr);
++                         prefix != NULL;
++                         prefix = strtok_r(NULL, ",", &saveptr))
++                    {
++                        if (prefix[0] != '\0' &&
++                            strncmp(prompt, prefix, strlen(prefix)) == 0)
++                        {
++                            accept_query = true;
++                            break;
++                        }
++                    }
++                    free(copy);
++                    free(prompt);
++                }
++            }
++            if (!accept_query)
++                return true;
+         }
+ 
+         execute_selected(seat, false, -1);

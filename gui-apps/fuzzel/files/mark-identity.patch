@@ -1,0 +1,120 @@
+--- a/application.h
++++ b/application.h
+@@ -71,6 +71,7 @@
+     uint32_t *title_colors; /* optional per-codepoint RRGGBBAA colors */
+     char32_t *render_title;
+     char32_t *mark_title;   /* optional title shown in the marked pane */
++    char32_t *mark_identity; /* optional stable identity for mark retention */
+     size_t index;
+ 
+     /* Additional metadata for desktop entries */
+--- a/application.c
++++ b/application.c
+@@ -398,6 +398,7 @@
+     if (app->render_title != app->title)
+         free(app->render_title);
+     free(app->mark_title);
++    free(app->mark_identity);
+     free(app->title_lowercase);
+     free(app->basename);
+     free(app->wexec);
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -75,6 +75,7 @@
+     char *icon_name = NULL;
+     char *style_spec = NULL;
+     char *mark_title = NULL;
++    char *mark_identity = NULL;
+     size_t style_spec_len = 0;
+     bool multi_select = false;
+     const char *extra = memchr(line, '\0', entry_len);
+@@ -94,6 +95,8 @@
+             multi_select = extra_len == 8 && extra[7] == '1';
+         } else if (extra_len > 6 && memcmp(extra, "\0mark\x1f", 6) == 0) {
+             mark_title = xstrndup(extra + 6, extra_len - 6);
++        } else if (extra_len > 8 && memcmp(extra, "\0markid\x1f", 8) == 0) {
++            mark_identity = xstrndup(extra + 8, extra_len - 8);
+         }
+         extra = next;
+     }
+@@ -105,6 +108,7 @@
+         free(icon_name);
+         free(style_spec);
+         free(mark_title);
++        free(mark_identity);
+         return NULL;
+     }
+ 
+@@ -159,6 +163,10 @@
+         app->mark_title = ambstoc32(mark_title);
+         free(mark_title);
+     }
++    if (mark_identity != NULL) {
++        app->mark_identity = ambstoc32(mark_identity);
++        free(mark_identity);
++    }
+     return app;
+ }
+ 
+--- a/wayland.c
++++ b/wayland.c
+@@ -3286,28 +3286,47 @@
+     return false;
+ }
+ 
++static bool
++mark_identity_equal(const struct application *a,
++                    const struct application *b)
++{
++    if (a->mark_identity == NULL || b->mark_identity == NULL)
++        return false;
++    const size_t len = c32len(a->mark_identity);
++    return len == c32len(b->mark_identity) &&
++        memcmp(a->mark_identity, b->mark_identity,
++               len * sizeof(a->mark_identity[0])) == 0;
++}
++
+ static struct application *
+ find_replacement_mark(struct application *old, struct application **new_rows,
+                       size_t new_count, const char *nth_format,
+                       char nth_delim)
+ {
+-    char *old_text = dmenu_accepted_text(old, nth_format, nth_delim);
++    const bool use_identity = old->mark_identity != NULL;
++    char *old_text = use_identity
++        ? NULL
++        : dmenu_accepted_text(old, nth_format, nth_delim);
+     struct application *match = NULL;
+ 
+-    if (old_text != NULL) {
+-        for (size_t i = 0; i < new_count; i++) {
+-            struct application *candidate = new_rows[i];
+-            if (candidate == NULL || candidate->marked)
+-                continue;
++    for (size_t i = 0; i < new_count; i++) {
++        struct application *candidate = new_rows[i];
++        if (candidate == NULL || candidate->marked)
++            continue;
++        bool same = false;
++        if (use_identity) {
++            same = mark_identity_equal(old, candidate);
++        } else if (candidate->mark_identity == NULL &&
++                   old_text != NULL)
++        {
+             char *new_text =
+                 dmenu_accepted_text(candidate, nth_format, nth_delim);
+-            bool same =
+-                new_text != NULL && strcmp(old_text, new_text) == 0;
++            same = new_text != NULL && strcmp(old_text, new_text) == 0;
+             free(new_text);
+-            if (same) {
+-                match = candidate;
+-                break;
+-            }
++        }
++        if (same) {
++            match = candidate;
++            break;
+         }
+     }
+     free(old_text);

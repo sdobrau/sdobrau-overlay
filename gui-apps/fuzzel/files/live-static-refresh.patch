@@ -1,0 +1,280 @@
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -158,7 +158,7 @@
+ dmenu_parse_dynamic(const char *data, size_t len,
+                     const char *with_nth_format,
+                     const char *match_nth_format,
+-                    char nth_delim, size_t *out_count)
++                    char nth_delim, bool live_provider, size_t *out_count)
+ {
+     *out_count = 0;
+     if (len == 0)
+@@ -183,7 +183,7 @@
+                 dmenu_parse_line(buffer + pos, line_len, count,
+                                  with_nth_format, match_nth_format, nth_delim);
+             if (app != NULL) {
+-                app->live_provider = true;
++                app->live_provider = live_provider;
+                 if (count == cap) {
+                     cap = cap == 0 ? 32 : cap * 2;
+                     result = xreallocarray(result, cap, sizeof(result[0]));
+--- a/dmenu.h
++++ b/dmenu.h
+@@ -24,7 +24,7 @@
+ struct application **dmenu_parse_dynamic(
+     const char *data, size_t len,
+     const char *with_nth_format, const char *match_nth_format,
+-    char nth_delim, size_t *out_count);
++    char nth_delim, bool live_provider, size_t *out_count);
+ 
+ void dmenu_live_action_event(
+     const struct application *app, const char *action_id,
+--- a/main.c
++++ b/main.c
+@@ -27,6 +27,7 @@
+ #include "log.h"
+ #include "application.h"
+ #include "char32.h"
++#include "column.h"
+ #include "config.h"
+ #include "dmenu.h"
+ #include "event.h"
+@@ -71,6 +72,7 @@
+     size_t live_control_cap;
+     bool live_control_payload;
+     size_t live_control_payload_len;
++    char *static_control_prefix;
+ 
+     struct {
+         struct {
+@@ -842,6 +844,7 @@
+             ctx->conf->dmenu.with_nth_format,
+             ctx->conf->dmenu.match_nth_format,
+             ctx->conf->dmenu.nth_delim,
++            true,
+             &new_count);
+     }
+ 
+@@ -896,6 +899,108 @@
+ }
+ 
+ static bool
++application_title_has_prefix(const struct application *app, const char *prefix)
++{
++    if (app == NULL || app->title == NULL || prefix == NULL)
++        return false;
++    char *title = ac32tombs(app->title);
++    if (title == NULL)
++        return false;
++    const size_t prefix_len = strlen(prefix);
++    const bool match =
++        strncmp(title, prefix, prefix_len) == 0 &&
++        (title[prefix_len] == '\0' || title[prefix_len] == ' ');
++    free(title);
++    return match;
++}
++
++static void
++context_replace_static_rows(
++    struct context *ctx, const char *prefix, const char *data, size_t len)
++{
++    size_t new_count = 0;
++    struct application **new_rows = dmenu_parse_dynamic(
++        data, len,
++        ctx->conf->dmenu.with_nth_format,
++        ctx->conf->dmenu.match_nth_format,
++        ctx->conf->dmenu.nth_delim,
++        false,
++        &new_count);
++
++    const struct match *selected = matches_get_match(ctx->matches);
++    char *selected_id = NULL;
++    if (selected != NULL && selected->application != NULL &&
++        selected->application->dmenu_input != NULL)
++    {
++        const char32_t *output = selected->application->dmenu_input;
++        char32_t *column = NULL;
++        if (ctx->conf->dmenu.accept_nth_format != NULL) {
++            column = nth_column(
++                output, ctx->conf->dmenu.nth_delim,
++                ctx->conf->dmenu.accept_nth_format);
++            if (column != NULL)
++                output = column;
++        }
++        selected_id = ac32tombs(output);
++        free(column);
++    }
++
++    size_t old_removed_count = 0;
++    size_t kept_count = 0;
++    mtx_lock(&ctx->apps->lock);
++    for (size_t i = 0; i < ctx->apps->count; i++) {
++        const struct application *app = ctx->apps->v[i];
++        if (!app->live_provider && application_title_has_prefix(app, prefix))
++            old_removed_count++;
++        else
++            kept_count++;
++    }
++
++    struct application **old_removed = old_removed_count > 0
++        ? xmalloc(old_removed_count * sizeof(old_removed[0]))
++        : NULL;
++    struct application **merged = (kept_count + new_count) > 0
++        ? xmalloc((kept_count + new_count) * sizeof(merged[0]))
++        : NULL;
++
++    size_t r = 0;
++    size_t k = 0;
++    for (size_t i = 0; i < ctx->apps->count; i++) {
++        struct application *app = ctx->apps->v[i];
++        if (!app->live_provider && application_title_has_prefix(app, prefix))
++            old_removed[r++] = app;
++        else
++            merged[k++] = app;
++    }
++    for (size_t i = 0; i < new_count; i++)
++        merged[k++] = new_rows[i];
++
++    free(ctx->apps->v);
++    ctx->apps->v = merged;
++    ctx->apps->count = kept_count + new_count;
++    ctx->apps->visible_count = kept_count + new_count;
++    mtx_unlock(&ctx->apps->lock);
++
++    free(new_rows);
++
++    matches_set_applications(ctx->matches, ctx->apps);
++    matches_update_no_delay(ctx->matches);
++    if (selected_id == NULL ||
++        !matches_selected_select_id(
++            ctx->matches, ctx->conf->dmenu.accept_nth_format,
++            ctx->conf->dmenu.nth_delim, selected_id))
++    {
++        matches_selected_set(ctx->matches, 0);
++    }
++    free(selected_id);
++    wayl_refresh(ctx->wayl);
++
++    for (size_t i = 0; i < old_removed_count; i++)
++        application_destroy(old_removed[i]);
++    free(old_removed);
++}
++
++static bool
+ fdm_live_control(struct fdm *fdm, int fd, int events, void *data)
+ {
+     struct context *ctx = data;
+@@ -932,9 +1037,18 @@
+         if (ctx->live_control_payload) {
+             if (ctx->live_control_size < ctx->live_control_payload_len)
+                 break;
+-            context_set_live_rows(
+-                ctx, ctx->live_control_buf,
+-                ctx->live_control_payload_len, true);
++            if (ctx->static_control_prefix != NULL) {
++                context_replace_static_rows(
++                    ctx, ctx->static_control_prefix,
++                    ctx->live_control_buf,
++                    ctx->live_control_payload_len);
++                free(ctx->static_control_prefix);
++                ctx->static_control_prefix = NULL;
++            } else {
++                context_set_live_rows(
++                    ctx, ctx->live_control_buf,
++                    ctx->live_control_payload_len, true);
++            }
+             memmove(
+                 ctx->live_control_buf,
+                 ctx->live_control_buf + ctx->live_control_payload_len,
+@@ -976,6 +1090,23 @@
+             if (endptr != line + 2 && *endptr == '\0') {
+                 ctx->live_control_payload = true;
+                 ctx->live_control_payload_len = payload_len;
++            }
++        } else if (line[0] == 'S' && line[1] == ' ') {
++            char *prefix = line + 2;
++            char *space = strchr(prefix, ' ');
++            if (space != NULL) {
++                *space = '\0';
++                char *endptr = NULL;
++                unsigned long payload_len =
++                    strtoul(space + 1, &endptr, 10);
++                if (prefix[0] != '\0' &&
++                    endptr != space + 1 && *endptr == '\0')
++                {
++                    free(ctx->static_control_prefix);
++                    ctx->static_control_prefix = xstrdup(prefix);
++                    ctx->live_control_payload = true;
++                    ctx->live_control_payload_len = payload_len;
++                }
+             }
+         } else if (line[0] != '\0') {
+             LOG_WARN("unknown live control command: %s", line);
+@@ -2629,6 +2760,8 @@
+     }
+     free(ctx.live_control_buf);
+     ctx.live_control_buf = NULL;
++    free(ctx.static_control_prefix);
++    ctx.static_control_prefix = NULL;
+ 
+     mtx_destroy(&icon_lock);
+ 
+--- a/match.c
++++ b/match.c
+@@ -27,6 +27,7 @@
+ #define LOG_ENABLE_DBG 0
+ #include "log.h"
+ #include "char32.h"
++#include "column.h"
+ #include "wayland.h"
+ #include "xmalloc.h"
+ #include "xsnprintf.h"
+@@ -843,6 +844,36 @@
+ }
+ 
+ bool
++matches_selected_select_id(struct matches *matches, const char *nth_format,
++                           char nth_delim, const char *id)
++{
++    if (id == NULL)
++        return false;
++
++    for (size_t i = 0; i < matches->match_count; i++) {
++        const struct application *app = matches->matches[i].application;
++        if (app == NULL || app->dmenu_input == NULL)
++            continue;
++        const char32_t *output = app->dmenu_input;
++        char32_t *column = NULL;
++        if (nth_format != NULL) {
++            column = nth_column(output, nth_delim, nth_format);
++            if (column != NULL)
++                output = column;
++        }
++        char *text = ac32tombs(output);
++        free(column);
++        const bool equal = text != NULL && strcmp(text, id) == 0;
++        free(text);
++        if (equal) {
++            matches->selected = i;
++            return true;
++        }
++    }
++    return false;
++}
++
++bool
+ matches_idx_select(struct matches *matches, size_t idx)
+ {
+     if (idx == (size_t)-1)
+--- a/match.h
++++ b/match.h
+@@ -68,6 +68,9 @@
+ size_t matches_get_match_index(const struct matches *matches);
+ 
+ bool matches_selected_select(struct matches *matches, const char *string);
++bool matches_selected_select_id(
++    struct matches *matches, const char *nth_format, char nth_delim,
++    const char *id);
+ bool matches_idx_select(struct matches *matches, size_t idx);
+ 
+ bool matches_selected_set(struct matches *matches, const size_t idx);

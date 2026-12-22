@@ -1,0 +1,214 @@
+--- a/application.h
++++ b/application.h
+@@ -111,6 +111,8 @@
+     struct icon icon;
+     bool visible;
+     bool startup_notify;
++    bool multi_select; /* entry allows multi-select in dmenu mode */
++    bool marked;       /* currently marked for multi-select */
+     unsigned count;
+     struct fcft_text_run *shaped;
+     struct fcft_text_run *shaped_bold;
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -185,21 +185,32 @@
+             char *icon_name = NULL;
+             char *style_spec = NULL;
+             size_t style_spec_len = 0;
++            bool multi_select = false;
+             const char *extra = memchr(buffer, '\0', entry_len);
+ 
+-            if (extra != NULL) {
+-                const size_t extra_len = delim_at - extra;
++            while (extra != NULL) {
++                const char *next = memchr(
++                    extra + 1, '\0', delim_at - (extra + 1));
++                const size_t extra_len =
++                    (next != NULL ? next : delim_at) - extra;
+ 
+                 /*
+-                 * 'extra' is "\0icon\x1f" - 6 characters. Require
+-                 * *more* than 6, since icon *name* cannot be empty
++                 * 'extra' starts with a NUL byte and ends at the next NUL
++                 * (or the line delimiter). Supported keys:
++                 *
++                 *   "\0icon\x1f<names>"
++                 *   "\0style\x1f<start-end:RRGGBB,...>"
++                 *   "\0multi\x1f1"
+                  */
+                 if (extra_len > 6 && memcmp(extra, "\0icon\x1f", 6) == 0)
+-                    icon_name = xstrndup(extra + 6, delim_at - (extra + 6));
++                    icon_name = xstrndup(extra + 6, extra_len - 6);
+                 else if (extra_len > 7 && memcmp(extra, "\0style\x1f", 7) == 0) {
+                     style_spec_len = extra_len - 7;
+                     style_spec = xstrndup(extra + 7, style_spec_len);
++                } else if (extra_len > 7 && memcmp(extra, "\0multi\x1f", 7) == 0) {
++                    multi_select = extra_len == 8 && extra[7] == '1';
+                 }
++                extra = next;
+             }
+ 
+             LOG_DBG("%s (icon=%s)", buffer, icon_name);
+@@ -265,6 +276,8 @@
+                 .title_len = c32len(lowercase),
+                 .icon = {.name = icon_name},
+                 .visible = true,
++                .multi_select = multi_select,
++                .marked = false,
+             };
+ 
+             tll_push_back(entries, app);
+--- a/key-binding.h
++++ b/key-binding.h
+@@ -29,6 +29,7 @@
+     BIND_ACTION_MATCHES_EXECUTE,
+     BIND_ACTION_MATCHES_EXECUTE_OR_NEXT,
+     BIND_ACTION_MATCHES_EXECUTE_INPUT,
++    BIND_ACTION_MATCHES_TOGGLE_MARK,
+     BIND_ACTION_MATCHES_PREV,
+     BIND_ACTION_MATCHES_PREV_WITH_WRAP,
+     BIND_ACTION_MATCHES_PREV_PAGE,
+--- a/config.c
++++ b/config.c
+@@ -59,6 +59,7 @@
+     [BIND_ACTION_MATCHES_EXECUTE] = "execute",
+     [BIND_ACTION_MATCHES_EXECUTE_OR_NEXT] = "execute-or-next",
+     [BIND_ACTION_MATCHES_EXECUTE_INPUT] = "execute-input",
++    [BIND_ACTION_MATCHES_TOGGLE_MARK] = "toggle-mark",
+     [BIND_ACTION_MATCHES_PREV] = "prev",
+     [BIND_ACTION_MATCHES_PREV_WITH_WRAP] = "prev-with-wrap",
+     [BIND_ACTION_MATCHES_PREV_PAGE] = "prev-page",
+@@ -1592,6 +1593,8 @@
+         {BIND_ACTION_MATCHES_EXECUTE_INPUT, m_shift, {{XKB_KEY_Return}}},
+         {BIND_ACTION_MATCHES_EXECUTE_INPUT, m_shift, {{XKB_KEY_KP_Enter}}},
+ 
++        {BIND_ACTION_MATCHES_TOGGLE_MARK, m_ctrl, {{XKB_KEY_space}}},
++
+         {BIND_ACTION_MATCHES_PREV, m_none, {{XKB_KEY_Up}}},
+         {BIND_ACTION_MATCHES_PREV, m_ctrl, {{XKB_KEY_p}}},
+         {BIND_ACTION_MATCHES_PREV_WITH_WRAP, m_none, {{XKB_KEY_ISO_Left_Tab}}},
+--- a/wayland.c
++++ b/wayland.c
+@@ -210,6 +210,7 @@
+     tll(struct seat) seats;
+ 
+     struct buffer_chain *chain;
++    tll(struct application *) marked;
+ 
+     bool shm_have_abgr161616;
+     bool shm_have_xbgr161616;
+@@ -655,15 +656,27 @@
+     ssize_t index = app != NULL ? app->index : -1;
+ 
+     if (wayl->conf->dmenu.enabled) {
+-        dmenu_execute(app, index, wayl->prompt, wayl->conf->dmenu.mode,
+-                      wayl->conf->dmenu.accept_nth_format,
+-                      wayl->conf->dmenu.nth_delim);
++        if (!as_is && tll_length(wayl->marked) > 0) {
++            tll_foreach(wayl->marked, it) {
++                struct application *marked_app = it->item;
++                dmenu_execute(
++                    marked_app, marked_app->index, wayl->prompt,
++                    wayl->conf->dmenu.mode,
++                    wayl->conf->dmenu.accept_nth_format,
++                    wayl->conf->dmenu.nth_delim);
++                marked_app->count++;
++            }
++        } else {
++            dmenu_execute(app, index, wayl->prompt, wayl->conf->dmenu.mode,
++                          wayl->conf->dmenu.accept_nth_format,
++                          wayl->conf->dmenu.nth_delim);
++            if (app != NULL)
++                app->count++;
++        }
+         wayl->exit_code = custom_success_exit_code >= 0
+             ? custom_success_exit_code
+             : EXIT_SUCCESS;
+         wayl->status = EXIT_UPDATE_CACHE;
+-        if (app != NULL)
+-            app->count++;
+     } else {
+         char *xdg_activation_token = NULL;
+         if (wayl->xdg_activation_v1 != NULL && app != NULL && app->startup_notify)
+@@ -818,8 +831,11 @@
+ 
+     case BIND_ACTION_MATCHES_EXECUTE: {
+         const size_t match_count = matches_get_total_count(wayl->matches);
++        const bool have_marked = tll_length(wayl->marked) > 0;
+ 
+-        if (prompt_text(wayl->prompt)[0] == '\0' && match_count == 0) {
++        if (!have_marked &&
++            prompt_text(wayl->prompt)[0] == '\0' && match_count == 0)
++        {
+             /* Empty prompt, and no matches -> do nothing */
+             return true;
+         }
+@@ -827,7 +843,7 @@
+         const bool dmenu_enabled = wayl->conf->dmenu.enabled;
+         const bool only_match = wayl->conf->dmenu.only_match;
+ 
+-        if (dmenu_enabled && only_match && match_count == 0) {
++        if (!have_marked && dmenu_enabled && only_match && match_count == 0) {
+             /* --only-match, and no matches -> do nothing */
+             return true;
+         }
+@@ -847,6 +863,27 @@
+         execute_selected(seat, true, -1);
+         return true;
+ 
++    case BIND_ACTION_MATCHES_TOGGLE_MARK: {
++        const struct match *match = matches_get_match(wayl->matches);
++        struct application *app = match != NULL ? match->application : NULL;
++        if (app != NULL && app->multi_select) {
++            if (app->marked) {
++                app->marked = false;
++                tll_foreach(wayl->marked, it) {
++                    if (it->item == app) {
++                        tll_remove(wayl->marked, it);
++                        break;
++                    }
++                }
++            } else {
++                app->marked = true;
++                tll_push_back(wayl->marked, app);
++            }
++            *refresh = true;
++        }
++        return true;
++    }
++
+     case BIND_ACTION_MATCHES_PREV:
+         *refresh = matches_selected_prev(wayl->matches, false);
+         return true;
+@@ -3410,6 +3447,7 @@
+     tll_foreach(wayl->monitors, it)
+         monitor_destroy(&it->item);
+     tll_free(wayl->monitors);
++    tll_free(wayl->marked);
+ 
+     free(wayl->preedit.text);
+     wayl->preedit.text = NULL;
+--- a/render.c
++++ b/render.c
+@@ -1838,6 +1838,21 @@
+         }
+     }
+ 
++    if (match->application->marked) {
++        pixman_color_t mark_color = is_selected
++            ? render->pix_selection_match_color
++            : render->pix_match_color;
++        const int mark_x =
++            render->border_size + max(1, (int)render->x_margin / 5);
++        const int mark_w = max(2, (int)roundf(3 * render->scale));
++        const int mark_y = entry_y + 2;
++        const int mark_h =
++            max(1, (int)(entry_lines * render->row_height) - 4);
++        pixman_image_fill_rectangles(
++            PIXMAN_OP_SRC, pix, &mark_color, 1,
++            &(pixman_rectangle16_t){mark_x, mark_y, mark_w, mark_h});
++    }
++
+     if (render_icons) {
+         struct icon *icon = &match->application->icon;
+         const int size = render->icon_height;

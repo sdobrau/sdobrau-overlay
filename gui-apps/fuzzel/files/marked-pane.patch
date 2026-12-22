@@ -1,0 +1,278 @@
+--- a/render.h
++++ b/render.h
+@@ -25,6 +25,10 @@
+ void render_resized(struct render *render, int *new_width, int *new_height);
+ void render_flush_text_run_cache(struct render *render);
+ 
++bool render_set_marked_apps(
++    struct render *render, struct application **apps, size_t count);
++void render_marked_pane(struct render *render, struct buffer *buf);
++
+ void render_background(const struct render *render, struct buffer *buf);
+ 
+ void render_message(struct render *render, struct buffer *buf);
+--- a/render.c
++++ b/render.c
+@@ -73,6 +73,10 @@
+     unsigned selection_corners_width;
+     unsigned selection_corners_height;
+ 
++    struct application **marked_apps;
++    size_t marked_count;
++    size_t marked_pane_lines;
++
+     float scale;
+     float dpi;
+     bool size_font_by_dpi;
+@@ -644,6 +648,12 @@
+     return render->border_size + render->x_margin - sel_margin;
+ }
+ 
++static int
++marked_pane_height(const struct render *render)
++{
++    return (int)(render->marked_pane_lines * render->row_height);
++}
++
+ void
+ render_message(struct render *render, struct buffer *buf)
+ {
+@@ -662,7 +672,8 @@
+ 
+ 
+     int x = render->border_size + render->x_margin;
+-    int y = render->border_size + render->y_margin + render_baseline(render);
++    int y = render->border_size + render->y_margin +
++            marked_pane_height(render) + render_baseline(render);
+ 
+     /* Erase background */
+     pixman_color_t bg = render->pix_background_color;
+@@ -671,7 +682,7 @@
+         PIXMAN_OP_SRC, buf->pix[0], &bg, 1,
+         &(pixman_rectangle16_t){
+             row_bg_x(render),
+-            render->border_size + render->y_margin,
++            render->border_size + render->y_margin + marked_pane_height(render),
+             buf->width - 2 * row_bg_x(render),
+             render->message_height});
+ 
+@@ -876,7 +887,9 @@
+     }
+ 
+     int x = render->border_size + render->x_margin;
+-    int y = render->border_size + render->y_margin + render_baseline(render) + render->message_height;
++    int y = render->border_size + render->y_margin +
++            marked_pane_height(render) + render_baseline(render) +
++            render->message_height;
+ 
+     /* Erase background */
+     pixman_color_t bg = render->pix_background_color;
+@@ -885,7 +898,8 @@
+         PIXMAN_OP_SRC, buf->pix[0], &bg, 1,
+         &(pixman_rectangle16_t){
+             row_bg_x(render),
+-            render->border_size + render->y_margin + render->message_height,
++            render->border_size + render->y_margin +
++                marked_pane_height(render) + render->message_height,
+             buf->width - 2 * row_bg_x(render),
+             render->row_height});
+ 
+@@ -1727,6 +1741,7 @@
+ {
+     return (render->border_size +
+             render->y_margin +
++            marked_pane_height(render) +
+             (render->conf->hide_prompt ? 0 : render->row_height) +
+             (render->conf->hide_prompt ? 0 : render->inner_pad) +
+             render->message_height);
+@@ -1785,6 +1800,110 @@
+         0, 0, 0, 0, x, y, w, h);
+ }
+ 
++bool
++render_set_marked_apps(
++    struct render *render, struct application **apps, size_t count)
++{
++    size_t lines = 0;
++    if (count > 1) {
++        for (size_t i = 0; i < count; i++)
++            lines += application_title_lines(apps[i]);
++    }
++
++    bool changed = lines != render->marked_pane_lines;
++
++    free(render->marked_apps);
++    render->marked_apps = NULL;
++    render->marked_count = 0;
++    render->marked_pane_lines = lines;
++
++    if (count > 0) {
++        render->marked_apps = xmalloc(count * sizeof(render->marked_apps[0]));
++        memcpy(render->marked_apps, apps,
++               count * sizeof(render->marked_apps[0]));
++        render->marked_count = count;
++    }
++    return changed;
++}
++
++void
++render_marked_pane(struct render *render, struct buffer *buf)
++{
++    if (render->marked_count <= 1 || render->marked_pane_lines == 0 ||
++        render->marked_apps == NULL)
++    {
++        return;
++    }
++
++    const int pane_y = render->border_size + render->y_margin;
++    const int pane_h = marked_pane_height(render);
++    const int x = row_bg_x(render);
++    const int width = buf->width - 2 * x;
++
++    pixman_color_t bg = render->pix_selection_color;
++    pixman_image_fill_rectangles(
++        PIXMAN_OP_SRC, buf->pix[0], &bg, 1,
++        &(pixman_rectangle16_t){x, pane_y, width, pane_h});
++
++    const int divider_h = max(1, (int)render->border_size / 2);
++    pixman_color_t divider = render->pix_mark_color;
++    pixman_image_fill_rectangles(
++        PIXMAN_OP_SRC, buf->pix[0], &divider, 1,
++        &(pixman_rectangle16_t){
++            x, pane_y + pane_h - divider_h, width, divider_h});
++
++    const enum fcft_subpixel subpixel =
++        (render->conf->colors.background.a == 1. &&
++         render->conf->colors.selection.a == 1.)
++            ? render->subpixel : FCFT_SUBPIXEL_NONE;
++    const double max_x =
++        buf->width - render->border_size - render->x_margin;
++    const struct match_substring no_matches[1] = {{0, 0}};
++
++    int line_y = pane_y;
++    for (size_t i = 0; i < render->marked_count; i++) {
++        const struct application *app = render->marked_apps[i];
++        const char32_t *title =
++            app->render_title != NULL ? app->render_title : app->title;
++        const size_t title_len = c32len(title);
++        const size_t entry_lines = application_title_lines(app);
++        size_t line_start = 0;
++        size_t line_index = 0;
++
++        for (size_t pos = 0; pos <= title_len; pos++) {
++            if (pos < title_len && title[pos] != U'\n')
++                continue;
++
++            const size_t line_len = pos - line_start;
++            if (line_len > 0) {
++                double line_x = render->border_size + render->x_margin;
++                const int baseline =
++                    line_y + render_baseline(render) +
++                    (int)line_index * (int)render->row_height;
++                struct fcft_text_run *line_run = NULL;
++                render_match_text(
++                    buf->pix[0], &line_x, baseline, max_x,
++                    title + line_start, line_len, line_start, title_len,
++                    0, no_matches, render->font, subpixel,
++                    pt_or_px_as_pixels(
++                        render, &render->conf->letter_spacing),
++                    render->conf->tabs,
++                    render->pix_selection_text_color,
++                    render->pix_selection_match_color,
++                    app->title_colors, render->gamma_correct, &line_run);
++                if (line_run != NULL)
++                    fcft_text_run_destroy(line_run);
++            }
++
++            line_start = pos + 1;
++            line_index++;
++            if (line_index >= entry_lines)
++                break;
++        }
++        line_y += (int)(entry_lines * render->row_height);
++    }
++}
++
+ static void
+ render_one_match_entry(struct render *render, const struct matches *matches,
+                        const struct match *match, bool render_icons,
+@@ -1839,19 +1958,6 @@
+         }
+     }
+ 
+-    if (match->application->marked) {
+-        pixman_color_t mark_color = render->pix_mark_color;
+-        const int mark_x =
+-            render->border_size + max(1, (int)render->x_margin / 5);
+-        const int mark_w = max(2, (int)roundf(3 * render->scale));
+-        const int mark_y = entry_y + 2;
+-        const int mark_h =
+-            max(1, (int)(entry_lines * render->row_height) - 4);
+-        pixman_image_fill_rectangles(
+-            PIXMAN_OP_SRC, pix, &mark_color, 1,
+-            &(pixman_rectangle16_t){mark_x, mark_y, mark_w, mark_h});
+-    }
+-
+     if (render_icons) {
+         struct icon *icon = &match->application->icon;
+         const int size = render->icon_height;
+@@ -2219,6 +2325,7 @@
+         y_margin +
+         (render->conf->hide_prompt ? 0 : row_height) +          /* The prompt (hidden if hide_prompt) */
+         (render->conf->hide_prompt ? 0 : inner_pad) +           /* Padding between prompt and matches (only if prompt shown) */
++        render->marked_pane_lines * row_height + /* Selected candidates pane */
+         render->conf->lines * row_height +   /* Matches */
+         message_lines * row_height +         /* Message */
+         y_margin +
+@@ -2333,6 +2440,7 @@
+ 
+     if (render->selection_corners != NULL)
+         pixman_image_unref(render->selection_corners);
++    free(render->marked_apps);
+ 
+     fcft_destroy(render->font);
+     fcft_destroy(render->font_bold);
+--- a/wayland.c
++++ b/wayland.c
+@@ -3107,6 +3107,25 @@
+     free(retained);
+ }
+ 
++static void
++sync_marked_pane(struct wayland *wayl)
++{
++    size_t count = tll_length(wayl->marked);
++    struct application **apps =
++        count > 0 ? xmalloc(count * sizeof(apps[0])) : NULL;
++    size_t actual = 0;
++    tll_foreach(wayl->marked, it) {
++        if (it->item != NULL)
++            apps[actual++] = it->item;
++    }
++
++    bool changed = render_set_marked_apps(wayl->render, apps, actual);
++    free(apps);
++
++    if (changed && wayl->layer_surface != NULL)
++        wayl_resized(wayl);
++}
++
+ void
+ wayl_refresh(struct wayland *wayl)
+ {
+@@ -3117,6 +3136,7 @@
+         return;
+ 
+     prune_unmatched_marks(wayl);
++    sync_marked_pane(wayl);
+ 
+     if (wayl->live_provider) {
+         char *text = ac32tombs(prompt_text(wayl->prompt));
+@@ -3201,6 +3221,7 @@
+ 
+     /* Background + border */
+     render_background(wayl->render, buf);
++    render_marked_pane(wayl->render, buf);
+ 
+     /* Window content */
+     matches_lock(wayl->matches);

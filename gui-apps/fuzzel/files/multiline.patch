@@ -1,0 +1,604 @@
+diff --git a/application.h b/application.h
+index 73246ce..e54b216 100644
+--- a/application.h
++++ b/application.h
+@@ -100,6 +100,7 @@ struct application {
+     char32_t *dmenu_match_nth; /* What to match against, with --match-nth= */
+ 
+     size_t title_len;
++    size_t title_lines;
+     size_t basename_len;
+     size_t wexec_len;
+     size_t generic_name_len;
+@@ -119,6 +120,12 @@ bool application_execute(
+     const struct application *app, const struct prompt *prompt,
+     const char *launch_prefix, const char *xdg_activation_token);
+ 
++static inline size_t
++application_title_lines(const struct application *app)
++{
++    return app->title_lines > 0 ? app->title_lines : 1;
++}
++
+ struct application_list {
+     struct application **v;
+     size_t count;
+diff --git a/dmenu.c b/dmenu.c
+index e240c77..b749919 100644
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -236,6 +236,17 @@ dmenu_load_entries(struct application_list *applications, char delim,
+                 ? xc32dup(wline)
+                 : nth_column(wline, nth_delim, with_nth_format);
+ 
++            /* RS (0x1e) is the in-line newline marker for newline-delimited
++             * dmenu streams; real newlines work with --dmenu0. */
++            size_t title_lines = 1;
++            const size_t title_char_len = c32len(title);
++            for (size_t i = 0; i < title_char_len; i++) {
++                if (title[i] == U'\x1e')
++                    title[i] = U'\n';
++                if (title[i] == U'\n')
++                    title_lines++;
++            }
++
+             uint32_t *title_colors = style_spec != NULL
+                 ? parse_dmenu_colors(style_spec, style_spec_len, c32len(title))
+                 : NULL;
+@@ -261,6 +272,7 @@ dmenu_load_entries(struct application_list *applications, char delim,
+                 .dmenu_match_nth = match_nth,
+                 .dmenu_match_nth_len = match_nth != NULL ? c32len(match_nth) : 0,
+                 .title = title,
++                .title_lines = title_lines,
+                 .title_colors = title_colors,
+                 .title_lowercase = lowercase,
+                 .title_len = c32len(lowercase),
+diff --git a/main.c b/main.c
+index eb3464f..3d8f2c7 100644
+--- a/main.c
++++ b/main.c
+@@ -662,6 +662,15 @@ populate_apps(void *_ctx)
+     return 0;
+ }
+ 
++static size_t
++applications_total_lines(const struct application_list *apps)
++{
++    size_t lines = 0;
++    for (size_t i = 0; i < apps->count; i++)
++        lines += application_title_lines(apps->v[i]);
++    return lines;
++}
++
+ static bool
+ process_event(struct context *ctx, enum event_type event)
+ {
+@@ -689,7 +698,7 @@ process_event(struct context *ctx, enum event_type event)
+             matches_all_applications_loaded_event(matches);
+ 
+             if (conf->dmenu.enabled && conf->minimal_lines) {
+-                const size_t effective_lines = min(apps->count, conf->lines);
++                const size_t effective_lines = min(applications_total_lines(apps), conf->lines);
+                 matches_max_matches_per_page_set(matches, effective_lines);
+                 ctx->conf->lines = effective_lines;
+                 wayl_resized(wayl);
+@@ -736,7 +745,7 @@ process_event(struct context *ctx, enum event_type event)
+          */
+         if ((!conf->dmenu.exit_immediately_if_empty || apps->count > 0) &&
+             (!(conf->dmenu.enabled && conf->minimal_lines) ||
+-             apps->count >= conf->lines))
++             applications_total_lines(apps) >= conf->lines))
+         {
+             wayl_ready_to_display(wayl);
+         }
+diff --git a/match.c b/match.c
+index 8172f5f..baca5be 100644
+--- a/match.c
++++ b/match.c
+@@ -657,26 +657,100 @@ matches_max_matches_per_page_set(struct matches *matches, size_t max_matches)
+     matches->max_matches_per_page = max_matches;
+ }
+ 
++static size_t
++match_entry_line_count(const struct matches *matches, size_t idx)
++{
++    return application_title_lines(matches->matches[idx].application);
++}
++
++static size_t
++page_end_from(const struct matches *matches, size_t start)
++{
++    if (matches->max_matches_per_page == 0)
++        return start;
++
++    size_t lines = 0;
++    size_t idx = start;
++    while (idx < matches->match_count) {
++        const size_t entry_lines = match_entry_line_count(matches, idx);
++        if (idx > start && lines + entry_lines > matches->max_matches_per_page)
++            break;
++        lines += entry_lines;
++        idx++;
++        if (lines >= matches->max_matches_per_page)
++            break;
++    }
++    return idx;
++}
++
++static size_t
++page_start_for_index(const struct matches *matches, size_t target)
++{
++    if (matches->max_matches_per_page == 0)
++        return target;
++
++    size_t start = 0;
++    while (start < matches->match_count) {
++        const size_t end = page_end_from(matches, start);
++        if (end <= start)
++            break;
++        if (target < end)
++            return start;
++        start = end;
++    }
++    return start;
++}
++
++static size_t
++page_start_for_selected(const struct matches *matches)
++{
++    if (matches->match_count == 0)
++        return 0;
++    return page_start_for_index(matches, matches->selected);
++}
++
+ size_t
+ matches_get_page_count(const struct matches *matches)
+ {
+-    return matches->max_matches_per_page != 0
+-        ? matches->match_count / matches->max_matches_per_page
+-        : matches->match_count;
++    if (matches->max_matches_per_page == 0)
++        return matches->match_count;
++
++    size_t pages = 0;
++    size_t start = 0;
++    while (start < matches->match_count) {
++        const size_t end = page_end_from(matches, start);
++        if (end <= start)
++            break;
++        start = end;
++        pages++;
++    }
++    return pages;
+ }
+ 
+ size_t
+ matches_get_page(const struct matches *matches)
+ {
+-    return matches->max_matches_per_page != 0
+-        ? matches->selected / matches->max_matches_per_page
+-        : matches->selected;
++    if (matches->max_matches_per_page == 0)
++        return matches->selected;
++
++    size_t page = 0;
++    size_t start = 0;
++    while (start < matches->match_count) {
++        const size_t end = page_end_from(matches, start);
++        if (end <= start)
++            break;
++        if (matches->selected < end)
++            return page;
++        start = end;
++        page++;
++    }
++    return page;
+ }
+ 
+ size_t
+ match_get_idx(const struct matches *matches, size_t idx)
+ {
+-    const size_t page_no = matches_get_page(matches);
++    const size_t page_no UNUSED = matches_get_page(matches);
+     const size_t items_on_page UNUSED = matches_get_count(matches);
+ 
+     LOG_DBG(
+@@ -686,7 +760,7 @@ match_get_idx(const struct matches *matches, size_t idx)
+         matches->max_matches_per_page, matches->match_count);
+ 
+     assert(idx < items_on_page);
+-    idx += page_no * matches->max_matches_per_page;
++    idx += page_start_for_selected(matches);
+ 
+     assert(idx < matches->match_count);
+     return idx;
+@@ -716,18 +790,15 @@ size_t
+ matches_get_count(const struct matches *matches)
+ {
+     const size_t total = matches->match_count;
+-    const size_t page_no = matches_get_page(matches);
+ 
+     if (matches->max_matches_per_page == 0)
+         return 0;
+ 
+     if (total == 0)
+         return 0;
+-    else if (page_no + 1 >= matches->page_count) {
+-        size_t remainder = total % matches->max_matches_per_page;
+-        return remainder == 0 ? matches->max_matches_per_page : remainder;
+-    } else
+-        return matches->max_matches_per_page;
++    const size_t start = page_start_for_selected(matches);
++    const size_t end = page_end_from(matches, start);
++    return end - start;
+ }
+ 
+ size_t
+@@ -739,9 +810,10 @@ matches_get_total_count(const struct matches *matches)
+ size_t
+ matches_get_match_index(const struct matches *matches)
+ {
+-    return matches->max_matches_per_page != 0
+-        ? matches->selected % matches->max_matches_per_page
+-        : 0;
++    if (matches->max_matches_per_page == 0)
++        return 0;
++    const size_t start = page_start_for_selected(matches);
++    return matches->selected >= start ? matches->selected - start : 0;
+ }
+ 
+ bool
+@@ -843,10 +915,9 @@ matches_selected_next(struct matches *matches, bool wrap)
+ bool
+ matches_selected_prev_page(struct matches *matches, bool scrolling)
+ {
+-    const size_t page_no = matches_get_page(matches);
+-    if (page_no > 0) {
+-        assert(matches->selected >= matches->max_matches_per_page);
+-        matches->selected -= matches->max_matches_per_page;
++    const size_t start = page_start_for_selected(matches);
++    if (start > 0) {
++        matches->selected = page_start_for_index(matches, start - 1);
+         return true;
+     } else if (!scrolling && matches->selected > 0) {
+         matches->selected = 0;
+@@ -859,11 +930,10 @@ matches_selected_prev_page(struct matches *matches, bool scrolling)
+ bool
+ matches_selected_next_page(struct matches *matches, bool scrolling)
+ {
+-    const size_t page_no = matches_get_page(matches);
+-    if (page_no + 1 < matches->page_count) {
+-        matches->selected = min(
+-            matches->selected + matches->max_matches_per_page,
+-            matches->match_count - 1);
++    const size_t start = page_start_for_selected(matches);
++    const size_t end = page_end_from(matches, start);
++    if (end < matches->match_count) {
++        matches->selected = end;
+         return true;
+     } else if (!scrolling && matches->selected < matches->match_count - 1) {
+         matches->selected = matches->match_count - 1;
+diff --git a/render.c b/render.c
+index e2fcec0..d9444b1 100644
+--- a/render.c
++++ b/render.c
+@@ -70,6 +70,8 @@ struct render {
+ 
+     /* Cached selection corners */
+     pixman_image_t *selection_corners;
++    unsigned selection_corners_width;
++    unsigned selection_corners_height;
+ 
+     float scale;
+     float dpi;
+@@ -1077,7 +1079,8 @@ out:
+ 
+ static void
+ render_match_text(pixman_image_t *pix, double *_x, double _y, double max_x,
+-                  const char32_t *text, size_t match_count,
++                  const char32_t *text, size_t text_len, size_t global_offset,
++                  size_t colors_len, size_t match_count,
+                   const struct match_substring matches[static match_count],
+                   struct fcft_font *font, enum fcft_subpixel subpixel,
+                   int letter_spacing, int tabs,
+@@ -1097,7 +1100,7 @@ render_match_text(pixman_image_t *pix, double *_x, double _y, double max_x,
+         (fcft_capabilities() & FCFT_CAPABILITY_TEXT_RUN_SHAPING))
+     {
+         *run = fcft_rasterize_text_run_utf32(
+-            font, c32len(text), text, subpixel);
++            font, text_len, text, subpixel);
+     }
+ 
+     if (*run != NULL) {
+@@ -1105,7 +1108,7 @@ render_match_text(pixman_image_t *pix, double *_x, double _y, double max_x,
+         clusters = (*run)->cluster;
+         count = (*run)->count;
+     } else {
+-        count = c32len(text);
++        count = text_len;
+         glyphs = xmalloc(count * sizeof(glyphs[0]));
+         clusters = xmalloc(count * sizeof(clusters[0]));
+         kern = xmalloc(count * sizeof(kern[0]));
+@@ -1150,8 +1153,8 @@ render_match_text(pixman_image_t *pix, double *_x, double _y, double max_x,
+             const struct match_substring *match = &matches[j];
+             assert(match->start >= 0);
+ 
+-            if (clusters[i] >= match->start &&
+-                clusters[i] < match->start + match->len)
++            if (clusters[i] + global_offset >= match->start &&
++                clusters[i] + global_offset < match->start + match->len)
+             {
+                 is_match = true;
+                 break;
+@@ -1169,8 +1172,9 @@ render_match_text(pixman_image_t *pix, double *_x, double _y, double max_x,
+         }
+ 
+         x += kern != NULL ? kern[i] : 0;
+-        const uint32_t style = colors != NULL && clusters[i] < c32len(text)
+-            ? colors[clusters[i]] : 0;
++        const uint32_t style = colors != NULL &&
++            clusters[i] + global_offset < colors_len
++            ? colors[clusters[i] + global_offset] : 0;
+         if (style != 0) {
+             if (style != last_style) {
+                 styled_color = rgba2pixman(gamma_correct, conf_hex_to_rgba(style));
+@@ -1697,6 +1701,26 @@ render_png(struct icon *icon, int x, int y, int size, pixman_image_t *pix,
+     time_finish(start_render, NULL, "%s rendered", icon->path);
+ }
+ 
++static size_t
++page_line_count(const struct matches *matches)
++{
++    const size_t match_count = matches_get_count(matches);
++    size_t lines = 0;
++    for (size_t i = 0; i < match_count; i++)
++        lines += application_title_lines(matches_get(matches, i)->application);
++    return lines;
++}
++
++static size_t
++entry_line_offset(const struct matches *matches, int idx)
++{
++    size_t lines = 0;
++    for (int i = 0; i < idx; i++)
++        lines += application_title_lines(
++            matches_get(matches, (size_t)i)->application);
++    return lines;
++}
++
+ static int
+ first_row_y(const struct render *render)
+ {
+@@ -1709,13 +1733,16 @@ first_row_y(const struct render *render)
+ 
+ static void
+ render_match_entry_background(const struct render *render,
+-                              int idx, int row_count,
++                              size_t line_start, int row_count,
+                               pixman_image_t *pix, int width)
+ {
++    if (row_count <= 0)
++        return;
++
+     pixman_color_t bg = render->pix_background_color;
+ 
+     const int x = row_bg_x(render);
+-    const int y = first_row_y(render) + idx * render->row_height;
++    const int y = first_row_y(render) + line_start * render->row_height;
+     const int w = width - 2 * row_bg_x(render);
+     const int h = row_count * render->row_height;
+ 
+@@ -1725,23 +1752,31 @@ render_match_entry_background(const struct render *render,
+ 
+ static void
+ render_selected_match_entry_background(struct render *render,
+-                                       int idx, pixman_image_t *pix, int width)
++                                       size_t line_start, size_t line_count,
++                                       pixman_image_t *pix, int width)
+ {
+     pixman_color_t bg = render->pix_selection_color;
+ 
+     const int x = row_bg_x(render);
+-    const int y = first_row_y(render) + idx * render->row_height;
++    const int y = first_row_y(render) + line_start * render->row_height;
+     const int w = width - 2 * row_bg_x(render);
+-    const int h = 1 * render->row_height;
++    const int h = line_count * render->row_height;
+ 
+     // limit radius to half of height, any larger and it causes weird shapes
+     // also limit it when horizontal padding is small, to prevent icon pop out
+     const unsigned int radius = min(
+         min(render->selection_border_radius, h / 2), render->x_margin);
+ 
+-    if (render->selection_corners == NULL) {
++    if (render->selection_corners == NULL ||
++        render->selection_corners_width != (unsigned)w ||
++        render->selection_corners_height != (unsigned)h)
++    {
++        if (render->selection_corners != NULL)
++            pixman_image_unref(render->selection_corners);
+         render->selection_corners = pixman_image_create_bits(
+             pixman_image_get_format(pix), w, h, NULL, w * 4);
++        render->selection_corners_width = w;
++        render->selection_corners_height = h;
+         render_rounded_rectangle(render->selection_corners, &bg, &bg, radius, 0, 0, 0, w, h);
+     }
+     pixman_image_composite(
+@@ -1769,10 +1804,15 @@ render_one_match_entry(struct render *render, const struct matches *matches,
+     double cur_x = render->border_size + render->x_margin;
+     double max_x = width - render->border_size - render->x_margin;
+ 
+-    render_match_entry_background(render, idx, 1, pix, width);
++    const size_t entry_lines = application_title_lines(match->application);
++    const size_t entry_line = entry_line_offset(matches, idx);
++    const int entry_y = first_row + entry_line * render->row_height;
++
++    render_match_entry_background(render, entry_line, entry_lines, pix, width);
+ 
+     if (is_selected) {
+-        render_selected_match_entry_background(render, idx, pix, width);
++        render_selected_match_entry_background(
++            render, entry_line, entry_lines, pix, width);
+ 
+         /* If currently selected item has a scalable icon, and if
+          * there's "enough" free space, render a large representation
+@@ -1783,8 +1823,8 @@ render_one_match_entry(struct render *render, const struct matches *matches,
+         const double img_x = (width - size) / 2.;
+         const double img_y_bottom = max(height - first_row, 0.);
+         const double img_y = max(img_y_bottom - size, 0.);
+-        const size_t match_count = matches_get_count(matches);
+-        const double list_end = first_row + match_count * render->row_height;
++        const size_t used_lines = page_line_count(matches);
++        const double list_end = first_row + used_lines * render->row_height;
+ 
+         LOG_DBG("img_y=%f, list_end=%f", img_y, list_end);
+ 
+@@ -1802,7 +1842,7 @@ render_one_match_entry(struct render *render, const struct matches *matches,
+         struct icon *icon = &match->application->icon;
+         const int size = render->icon_height;
+         const int img_x = cur_x;
+-        const int img_y = first_row + idx * render->row_height + (render->row_height - size) / 2;
++        const int img_y = entry_y + (render->row_height - size) / 2;
+ 
+         switch (icon->type) {
+         case ICON_NONE:
+@@ -1831,47 +1871,59 @@ render_one_match_entry(struct render *render, const struct matches *matches,
+             : 0) +
+         pt_or_px_as_pixels(render, &render->conf->letter_spacing);
+ 
+-    /* Replace newlines in title, with spaces (basic support for
+-     * multiline entries) */
+-    if (match->application->render_title == NULL) {
+-        char32_t *newline = c32chr(match->application->title, U'\n');
++    if (match->application->render_title == NULL)
++        match->application->render_title = match->application->title;
+ 
+-        if (newline != NULL) {
+-            char32_t *render_title = xc32dup(match->application->title);
++    const char32_t *title = match->application->render_title;
++    const size_t title_len = c32len(title);
++    const int y = entry_y + render_baseline(render);
++    const double title_start_x = cur_x;
++    const double title_max_x = max_x - (ellipses != NULL ? ellipses->width : 0);
+ 
+-            newline = render_title + (newline - match->application->title);
+-            *newline = U' ';
++    size_t line_start = 0;
++    size_t line_index = 0;
++    for (size_t i = 0; i <= title_len; i++) {
++        if (i < title_len && title[i] != U'\n')
++            continue;
+ 
+-            while ((newline = c32chr(newline, U'\n')) != NULL)
+-                *newline = U' ';
++        const size_t line_len = i - line_start;
++        if (line_len > 0) {
++            double line_x = title_start_x;
++            const int line_y = y + (int)line_index * (int)render->row_height;
++            struct fcft_text_run *line_run = NULL;
++            struct fcft_text_run **run_cache = NULL;
++            if (entry_lines <= 1) {
++                run_cache = is_selected
++                    ? &match->application->shaped_bold
++                    : &match->application->shaped;
++            }
+ 
+-            match->application->render_title = render_title;
+-        } else {
+-            /* No newlines, use title as-is */
+-            match->application->render_title = match->application->title;
++            render_match_text(
++                pix, &line_x, line_y, title_max_x,
++                title + line_start, line_len, line_start, title_len,
++                match->pos_count, match->pos,
++                font, subpixel,
++                pt_or_px_as_pixels(render, &render->conf->letter_spacing),
++                render->conf->tabs,
++                (is_selected
++                    ? render->pix_selection_text_color
++                    : render->pix_text_color),
++                (is_selected
++                    ? render->pix_selection_match_color
++                    : render->pix_match_color),
++                match->application->title_colors,
++                render->gamma_correct,
++                run_cache != NULL ? run_cache : &line_run);
++
++            if (line_run != NULL)
++                fcft_text_run_destroy(line_run);
+         }
+-    }
+ 
+-    const int y = first_row + render_baseline(render) + idx * render->row_height;
+-
+-    /* Application title */
+-    render_match_text(
+-        pix, &cur_x, y, max_x - (ellipses != NULL ? ellipses->width : 0),
+-        match->application->render_title, match->pos_count, match->pos,
+-        font, subpixel,
+-        pt_or_px_as_pixels(render, &render->conf->letter_spacing),
+-        render->conf->tabs,
+-        (is_selected
+-            ? render->pix_selection_text_color
+-            : render->pix_text_color),
+-        (is_selected
+-            ? render->pix_selection_match_color
+-            : render->pix_match_color),
+-        match->application->title_colors,
+-        render->gamma_correct,
+-        (is_selected
+-            ? &match->application->shaped_bold
+-            : &match->application->shaped));
++        line_start = i + 1;
++        line_index++;
++        if (line_index >= entry_lines)
++            break;
++    }
+ }
+ 
+ void
+@@ -1899,8 +1951,10 @@ render_match_list(struct render *render, struct buffer *buf,
+ 
+     /* Erase background of the "empty" area, after the last match */
+     const size_t effective_lines = matches_max_matches_per_page(matches);
++    const size_t used_lines = page_line_count(matches);
+     render_match_entry_background(
+-        render, match_count, effective_lines - match_count,
++        render, used_lines,
++        effective_lines > used_lines ? (int)(effective_lines - used_lines) : 0,
+         buf->pix[0], buf->width);
+ 
+     for (size_t i = 0; i < match_count; i++) {
+@@ -2278,18 +2332,23 @@ render_get_row_num(const struct render *render, int width, int x, int y,
+ 
+     const int min_x = row_bg_x(render);
+     const int max_x = width - (min_x);
+-
+     const int first_row = first_row_y(render);
+ 
+-    const size_t match_count = matches_get_count(matches);
+-    const size_t last_row = first_row + match_count * row_height;
+-
+-    ssize_t row = -1;
+-
+-    if (y >= first_row && y < last_row && x >= min_x && x < max_x)
+-        row = (y - first_row) / row_height;
++    if (x < min_x || x >= max_x || y < first_row)
++        return -1;
+ 
+-    return row;
++    const size_t match_count = matches_get_count(matches);
++    size_t line = 0;
++    for (size_t i = 0; i < match_count; i++) {
++        const size_t lines = application_title_lines(
++            matches_get(matches, i)->application);
++        const int top = first_row + (int)line * row_height;
++        const int bottom = top + (int)lines * row_height;
++        if (y >= top && y < bottom)
++            return (ssize_t)i;
++        line += lines;
++    }
++    return -1;
+ }
+ 
+ void

@@ -1,0 +1,377 @@
+--- a/key-binding.h
++++ b/key-binding.h
+@@ -30,6 +30,7 @@
+     BIND_ACTION_MATCHES_EXECUTE_OR_NEXT,
+     BIND_ACTION_MATCHES_EXECUTE_INPUT,
+     BIND_ACTION_MATCHES_TOGGLE_MARK,
++    BIND_ACTION_MATCHES_FOCUS_MARKED,
+     BIND_ACTION_MATCHES_PREV,
+     BIND_ACTION_MATCHES_PREV_WITH_WRAP,
+     BIND_ACTION_MATCHES_PREV_PAGE,
+--- a/config.c
++++ b/config.c
+@@ -60,6 +60,7 @@
+     [BIND_ACTION_MATCHES_EXECUTE_OR_NEXT] = "execute-or-next",
+     [BIND_ACTION_MATCHES_EXECUTE_INPUT] = "execute-input",
+     [BIND_ACTION_MATCHES_TOGGLE_MARK] = "toggle-mark",
++    [BIND_ACTION_MATCHES_FOCUS_MARKED] = "focus-marked",
+     [BIND_ACTION_MATCHES_PREV] = "prev",
+     [BIND_ACTION_MATCHES_PREV_WITH_WRAP] = "prev-with-wrap",
+     [BIND_ACTION_MATCHES_PREV_PAGE] = "prev-page",
+@@ -1597,6 +1598,7 @@
+         {BIND_ACTION_MATCHES_EXECUTE_INPUT, m_shift, {{XKB_KEY_KP_Enter}}},
+ 
+         {BIND_ACTION_MATCHES_TOGGLE_MARK, m_ctrl, {{XKB_KEY_space}}},
++        {BIND_ACTION_MATCHES_FOCUS_MARKED, m_alt, {{XKB_KEY_o}}},
+ 
+         {BIND_ACTION_MATCHES_PREV, m_none, {{XKB_KEY_Up}}},
+         {BIND_ACTION_MATCHES_PREV, m_ctrl, {{XKB_KEY_p}}},
+--- a/render.h
++++ b/render.h
+@@ -26,7 +26,8 @@
+ void render_flush_text_run_cache(struct render *render);
+ 
+ bool render_set_marked_apps(
+-    struct render *render, struct application **apps, size_t count);
++    struct render *render, struct application **apps, size_t count,
++    bool active, bool focused, size_t selected);
+ void render_marked_pane(struct render *render, struct buffer *buf);
+ 
+ void render_background(const struct render *render, struct buffer *buf);
+--- a/render.c
++++ b/render.c
+@@ -76,6 +76,8 @@
+     struct application **marked_apps;
+     size_t marked_count;
+     size_t marked_pane_lines;
++    bool marked_focused;
++    size_t marked_selected;
+ 
+     float scale;
+     float dpi;
+@@ -1802,10 +1804,11 @@
+ 
+ bool
+ render_set_marked_apps(
+-    struct render *render, struct application **apps, size_t count)
++    struct render *render, struct application **apps, size_t count,
++    bool active, bool focused, size_t selected)
+ {
+     size_t lines = 0;
+-    if (count > 1) {
++    if (active) {
+         for (size_t i = 0; i < count; i++)
+             lines += application_title_lines(apps[i]);
+     }
+@@ -1816,6 +1819,8 @@
+     render->marked_apps = NULL;
+     render->marked_count = 0;
+     render->marked_pane_lines = lines;
++    render->marked_focused = active && focused && count > 0;
++    render->marked_selected = selected;
+ 
+     if (count > 0) {
+         render->marked_apps = xmalloc(count * sizeof(render->marked_apps[0]));
+@@ -1829,7 +1834,7 @@
+ void
+ render_marked_pane(struct render *render, struct buffer *buf)
+ {
+-    if (render->marked_count <= 1 || render->marked_pane_lines == 0 ||
++    if (render->marked_count == 0 || render->marked_pane_lines == 0 ||
+         render->marked_apps == NULL)
+     {
+         return;
+@@ -1840,7 +1845,7 @@
+     const int x = row_bg_x(render);
+     const int width = buf->width - 2 * x;
+ 
+-    pixman_color_t bg = render->pix_selection_color;
++    pixman_color_t bg = render->pix_background_color;
+     pixman_image_fill_rectangles(
+         PIXMAN_OP_SRC, buf->pix[0], &bg, 1,
+         &(pixman_rectangle16_t){x, pane_y, width, pane_h});
+@@ -1867,6 +1872,17 @@
+             app->render_title != NULL ? app->render_title : app->title;
+         const size_t title_len = c32len(title);
+         const size_t entry_lines = application_title_lines(app);
++        const int row_height = (int)(entry_lines * render->row_height);
++        const bool focused =
++            render->marked_focused && i == render->marked_selected;
++        if (focused) {
++            pixman_color_t selection = render->pix_selection_color;
++            pixman_image_fill_rectangles(
++                PIXMAN_OP_SRC, buf->pix[0], &selection, 1,
++                &(pixman_rectangle16_t){
++                    x, line_y, width, row_height});
++        }
++        struct fcft_font *font = focused ? render->font_bold : render->font;
+         size_t line_start = 0;
+         size_t line_index = 0;
+ 
+@@ -1884,12 +1900,16 @@
+                 render_match_text(
+                     buf->pix[0], &line_x, baseline, max_x,
+                     title + line_start, line_len, line_start, title_len,
+-                    0, no_matches, render->font, subpixel,
++                    0, no_matches, font, subpixel,
+                     pt_or_px_as_pixels(
+                         render, &render->conf->letter_spacing),
+                     render->conf->tabs,
+-                    render->pix_selection_text_color,
+-                    render->pix_selection_match_color,
++                    (focused
++                        ? render->pix_selection_text_color
++                        : render->pix_text_color),
++                    (focused
++                        ? render->pix_selection_match_color
++                        : render->pix_match_color),
+                     app->title_colors, render->gamma_correct, &line_run);
+                 if (line_run != NULL)
+                     fcft_text_run_destroy(line_run);
+@@ -1900,7 +1920,7 @@
+             if (line_index >= entry_lines)
+                 break;
+         }
+-        line_y += (int)(entry_lines * render->row_height);
++        line_y += row_height;
+     }
+ }
+ 
+@@ -2081,7 +2101,8 @@
+         if (render->workers.count == 0) {
+             const struct match *match = matches_get(matches, i);
+             render_one_match_entry(
+-                render, matches, match, render_icons, i, i == selected,
++                render, matches, match, render_icons, i,
++                i == selected && !render->marked_focused,
+                 buf->width, buf->height, buf->pix[0],
+ #if defined(FUZZEL_ENABLE_CAIRO)
+                 buf->cairo[0]
+@@ -2160,7 +2181,8 @@
+                 const struct match *match = matches_get(matches, row_no);
+                 render_one_match_entry(
+                     render, matches, match, render_icons,
+-                    row_no, row_no == selected, buf->width, buf->height,
++                    row_no, row_no == selected && !render->marked_focused,
++                    buf->width, buf->height,
+                     buf->pix[my_id],
+ #if defined(FUZZEL_ENABLE_CAIRO)
+                     buf->cairo[my_id]
+--- a/wayland.c
++++ b/wayland.c
+@@ -221,6 +221,9 @@
+ 
+     struct buffer_chain *chain;
+     tll(struct application *) marked;
++    bool marked_pane_active;
++    bool marked_focus;
++    size_t marked_selected;
+     tll(struct live_binding) live_bindings;
+ 
+     bool live_provider;
+@@ -627,6 +630,31 @@
+ }
+ 
+ static bool
++marked_selected_step(struct wayland *wayl, ssize_t delta, bool wrap)
++{
++    const size_t count = tll_length(wayl->marked);
++    if (count == 0)
++        return false;
++
++    ssize_t idx = (ssize_t)wayl->marked_selected + delta;
++    if (wrap) {
++        idx %= (ssize_t)count;
++        if (idx < 0)
++            idx += (ssize_t)count;
++    } else {
++        if (idx < 0)
++            idx = 0;
++        else if (idx >= (ssize_t)count)
++            idx = (ssize_t)count - 1;
++    }
++
++    if ((size_t)idx == wayl->marked_selected)
++        return false;
++    wayl->marked_selected = (size_t)idx;
++    return true;
++}
++
++static bool
+ check_auto_select(struct seat *seat, bool refresh)
+ {
+     struct wayland *wayl = seat->wayl;
+@@ -920,7 +948,56 @@
+         execute_selected(seat, true, -1);
+         return true;
+ 
++    case BIND_ACTION_MATCHES_FOCUS_MARKED:
++        if (wayl->marked_pane_active && tll_length(wayl->marked) > 0) {
++            wayl->marked_focus = !wayl->marked_focus;
++            if (wayl->marked_focus &&
++                wayl->marked_selected >= tll_length(wayl->marked))
++            {
++                wayl->marked_selected = 0;
++            }
++            *refresh = true;
++        }
++        return true;
++
+     case BIND_ACTION_MATCHES_TOGGLE_MARK: {
++        if (wayl->marked_focus && wayl->marked_pane_active &&
++            tll_length(wayl->marked) > 0)
++        {
++            struct application *target = NULL;
++            size_t idx = 0;
++            tll_foreach(wayl->marked, it) {
++                if (idx == wayl->marked_selected) {
++                    target = it->item;
++                    break;
++                }
++                idx++;
++            }
++            if (target != NULL) {
++                target->marked = false;
++                idx = 0;
++                tll_foreach(wayl->marked, it) {
++                    if (idx == wayl->marked_selected) {
++                        tll_remove(wayl->marked, it);
++                        break;
++                    }
++                    idx++;
++                }
++                if (wayl->marked_selected >= tll_length(wayl->marked) &&
++                    wayl->marked_selected > 0)
++                {
++                    wayl->marked_selected--;
++                }
++                if (tll_length(wayl->marked) == 0) {
++                    wayl->marked_focus = false;
++                    wayl->marked_pane_active = false;
++                    wayl->marked_selected = 0;
++                }
++                *refresh = true;
++            }
++            return true;
++        }
++
+         const struct match *match = matches_get_match(wayl->matches);
+         struct application *app = match != NULL ? match->application : NULL;
+         if (app != NULL && app->multi_select) {
+@@ -942,35 +1019,68 @@
+     }
+ 
+     case BIND_ACTION_MATCHES_PREV:
+-        *refresh = matches_selected_prev(wayl->matches, false);
++        *refresh = wayl->marked_focus
++            ? marked_selected_step(wayl, -1, false)
++            : matches_selected_prev(wayl->matches, false);
+         return true;
+ 
+     case BIND_ACTION_MATCHES_PREV_WITH_WRAP:
+-        *refresh = matches_selected_prev(wayl->matches, true);
++        *refresh = wayl->marked_focus
++            ? marked_selected_step(wayl, -1, true)
++            : matches_selected_prev(wayl->matches, true);
+         return true;
+ 
+     case BIND_ACTION_MATCHES_PREV_PAGE:
+-        *refresh = matches_selected_prev_page(wayl->matches, false);
++        *refresh = wayl->marked_focus
++            ? marked_selected_step(
++                  wayl,
++                  -(ssize_t)(wayl->conf->lines > 0
++                                 ? wayl->conf->lines : 1),
++                  false)
++            : matches_selected_prev_page(wayl->matches, false);
+         return true;
+ 
+     case BIND_ACTION_MATCHES_NEXT:
+-        *refresh = matches_selected_next(wayl->matches, false);
++        *refresh = wayl->marked_focus
++            ? marked_selected_step(wayl, 1, false)
++            : matches_selected_next(wayl->matches, false);
+         return true;
+ 
+     case BIND_ACTION_MATCHES_NEXT_WITH_WRAP:
+-        *refresh = matches_selected_next(wayl->matches, true);
++        *refresh = wayl->marked_focus
++            ? marked_selected_step(wayl, 1, true)
++            : matches_selected_next(wayl->matches, true);
+         return true;
+ 
+     case BIND_ACTION_MATCHES_NEXT_PAGE:
+-        *refresh = matches_selected_next_page(wayl->matches, false);
++        *refresh = wayl->marked_focus
++            ? marked_selected_step(
++                  wayl,
++                  (ssize_t)(wayl->conf->lines > 0
++                                ? wayl->conf->lines : 1),
++                  false)
++            : matches_selected_next_page(wayl->matches, false);
+         return true;
+ 
+     case BIND_ACTION_MATCHES_FIRST:
+-        *refresh = matches_selected_first(wayl->matches);
++        if (wayl->marked_focus) {
++            *refresh = wayl->marked_selected != 0;
++            wayl->marked_selected = 0;
++        } else {
++            *refresh = matches_selected_first(wayl->matches);
++        }
+         return true;
+ 
+     case BIND_ACTION_MATCHES_LAST:
+-        *refresh = matches_selected_last(wayl->matches);
++        if (wayl->marked_focus) {
++            const size_t count = tll_length(wayl->marked);
++            if (count > 0) {
++                *refresh = wayl->marked_selected != count - 1;
++                wayl->marked_selected = count - 1;
++            }
++        } else {
++            *refresh = matches_selected_last(wayl->matches);
++        }
+         return true;
+ 
+     case BIND_ACTION_CUSTOM_1:
+@@ -1288,6 +1398,8 @@
+     if (count == 0)
+         return;
+ 
++    if (wayl->marked_focus)
++        wayl->marked_focus = false;
+     prompt_insert_chars(wayl->prompt, buf, count);
+ 
+     matches_update_incremental(wayl->matches);
+@@ -3111,6 +3223,18 @@
+ sync_marked_pane(struct wayland *wayl)
+ {
+     size_t count = tll_length(wayl->marked);
++    if (count > 0)
++        wayl->marked_pane_active = true;
++    if (count == 0) {
++        wayl->marked_pane_active = false;
++        wayl->marked_focus = false;
++        wayl->marked_selected = 0;
++    }
++    if (!wayl->marked_pane_active)
++        wayl->marked_focus = false;
++    if (wayl->marked_selected >= count)
++        wayl->marked_selected = count > 0 ? count - 1 : 0;
++
+     struct application **apps =
+         count > 0 ? xmalloc(count * sizeof(apps[0])) : NULL;
+     size_t actual = 0;
+@@ -3119,7 +3243,10 @@
+             apps[actual++] = it->item;
+     }
+ 
+-    bool changed = render_set_marked_apps(wayl->render, apps, actual);
++    bool changed = render_set_marked_apps(
++        wayl->render, apps, actual,
++        wayl->marked_pane_active, wayl->marked_focus,
++        wayl->marked_selected);
+     free(apps);
+ 
+     if (changed && wayl->layer_surface != NULL)

@@ -1,0 +1,14 @@
+--- a/main.c
++++ b/main.c
+@@ -2295,6 +2295,11 @@
+ 
+     /* Don’t allow multiple instances (in the same Wayland session) */
+     lock_file = lock_file_name();
++    if (lock_file != NULL && getenv("FUZZEL_OMNI_ALLOW_MULTI") != NULL) {
++        /* Explicit opt-out for the Emacs completion bridge's nested menus. */
++        free(lock_file);
++        lock_file = NULL;
++    }
+     if (lock_file != NULL) {
+         if (!acquire_file_lock(lock_file, &file_lock_fd)) {
+             unlink_lock_file = false;

@@ -1,0 +1,100 @@
+diff --git a/dmenu.c b/dmenu.c
+index d53ed7c..2da549d 100644
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -301,9 +301,16 @@ dmenu_load_entries(struct application_list *applications, char delim,
+             const size_t entry_len = delim_at - buffer;
+             *delim_at = '\0';
+ 
+-            struct application *app =
+-                dmenu_parse_line(buffer, entry_len, app_idx,
+-                                 with_nth_format, match_nth_format, nth_delim);
++            static const char stream_done[] =
++                "\x1f" "OMNI_STREAM_DONE";
++            const bool stream_done_line =
++                entry_len == sizeof(stream_done) - 1 &&
++                memcmp(buffer, stream_done, entry_len) == 0;
++            struct application *app = stream_done_line
++                ? NULL
++                : dmenu_parse_line(
++                    buffer, entry_len, app_idx,
++                    with_nth_format, match_nth_format, nth_delim);
+ 
+             /* Consume entry from input buffer */
+             const size_t consume = delim_at + 1 - buffer;
+@@ -318,10 +325,30 @@ dmenu_load_entries(struct application_list *applications, char delim,
+              * to return that original position. Advance the counter even when
+              * the entry itself is dropped.
+              */
+-            app_idx++;
++            if (!stream_done_line)
++                app_idx++;
+             if (app != NULL) {
+                 tll_push_back(entries, app);
+             }
++            if (stream_done_line && event_fd >= 0) {
++                mtx_lock(&applications->lock);
++                const size_t new_count =
++                    applications->count + tll_length(entries);
++                if (new_count > applications->count) {
++                    applications->v = xreallocarray(
++                        applications->v, new_count,
++                        sizeof(applications->v[0]));
++                    size_t i = applications->count;
++                    tll_foreach(entries, it) {
++                        applications->v[i++] = it->item;
++                        tll_remove(entries, it);
++                    }
++                    applications->count =
++                        applications->visible_count = new_count;
++                }
++                send_event(event_fd, EVENT_APPS_BATCH_DONE);
++                mtx_unlock(&applications->lock);
++            }
+         }
+ 
+         if (event_fd >= 0) {
+diff --git a/event.h b/event.h
+index 302a915..0420f85 100644
+--- a/event.h
++++ b/event.h
+@@ -4,6 +4,7 @@ enum event_type {
+     EVENT_APPS_SOME_LOADED,
+     EVENT_APPS_ALL_LOADED,
+     EVENT_ICONS_LOADED,
++    EVENT_APPS_BATCH_DONE,
+ 
+     EVENT_INVALID,
+ };
+diff --git a/main.c b/main.c
+index eed984c..999e865 100644
+--- a/main.c
++++ b/main.c
+@@ -690,7 +690,8 @@ process_event(struct context *ctx, enum event_type event)
+ 
+     switch (event) {
+     case EVENT_APPS_SOME_LOADED:
+-    case EVENT_APPS_ALL_LOADED: {
++    case EVENT_APPS_ALL_LOADED:
++    case EVENT_APPS_BATCH_DONE: {
+         if (event == EVENT_APPS_ALL_LOADED) {
+             time_finish(
+                 ctx->timing.apps.start, ctx->timing.apps.stop, "apps loaded");
+@@ -717,10 +718,14 @@ process_event(struct context *ctx, enum event_type event)
+         const size_t match_count = matches_get_count(matches);
+         const size_t matches_per_page = matches_max_matches_per_page(matches);
+ 
+-        if (conf->match_counter ||
++        const bool live_provider =
++            getenv("FUZZEL_OMNI_LIVE_PROVIDER") != NULL;
++
++        if (event == EVENT_APPS_BATCH_DONE ||
+             event == EVENT_APPS_ALL_LOADED ||
+-            getenv("FUZZEL_OMNI_LIVE_PROVIDER") != NULL ||
+-            match_count < matches_per_page)
++            (!live_provider &&
++             (conf->match_counter ||
++              match_count < matches_per_page)))
+         {
+             /*
+              * Only update matches if

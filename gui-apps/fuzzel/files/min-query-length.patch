@@ -1,0 +1,42 @@
+--- a/match.c
++++ b/match.c
+@@ -1526,8 +1526,29 @@
+ 
+     const char32_t *ptext = prompt_text(matches->prompt);
+ 
++    size_t min_query_length = 2;
++    const char *env_min_query_length = getenv("FUZZEL_MIN_QUERY_LENGTH");
++    if (env_min_query_length != NULL) {
++        char *endptr = NULL;
++        unsigned long value = strtoul(env_min_query_length, &endptr, 10);
++        if (endptr != env_min_query_length && *endptr == '\0')
++            min_query_length = value;
++    }
++
++    /* A leading ':' requests free-form search across all providers. */
++    const char32_t *query_text = ptext[0] == U':' ? ptext + 1 : ptext;
++
++    /* Hide all candidates until the configured minimum prompt length. */
++    if (c32len(query_text) < min_query_length) {
++        matches->match_count = 0;
++        matches->selected = 0;
++        matches->page_count = 1;
++        goto unlock_and_return;
++    }
++
++    /* With min length 0, empty input/query still lists all entries. */
+     /* Nothing entered; all programs found matches */
+-    if (ptext[0] == '\0') {
++    if (query_text[0] == '\0') {
+         matches->match_count = 0;
+         for (size_t i = 0; i < matches->matches_size; i++) {
+             if (!matches->applications->v[i]->visible)
+@@ -1584,7 +1605,7 @@
+ 
+     LOG_DBG("match update begin");
+ 
+-    char32_t *copy = xc32dup(ptext);
++    char32_t *copy = xc32dup(query_text);
+     for (char32_t *p = copy; *p != U'\0'; p++)
+         *p = toc32lower(*p);
+ 

@@ -1,0 +1,139 @@
+--- a/wayland.c
++++ b/wayland.c
+@@ -662,6 +662,24 @@
+ }
+ 
+ static void
++pin_marked_apps(struct wayland *wayl)
++{
++    tll_foreach(wayl->marked, it) {
++        if (it->item != NULL)
++            it->item->mark_pinned = true;
++    }
++}
++
++static void
++preserve_marks_for_query_edit(struct wayland *wayl)
++{
++    if (wayl->marked_focus) {
++        pin_marked_apps(wayl);
++        wayl->marked_focus = false;
++    }
++}
++
++static void
+ update_prompt_prefix_pins(struct wayland *wayl)
+ {
+     char *prefix = prompt_prefix_token(prompt_text(wayl->prompt));
+@@ -671,10 +689,7 @@
+     }
+ 
+     if (strcmp(prefix, wayl->last_prompt_prefix) != 0) {
+-        tll_foreach(wayl->marked, it) {
+-            if (it->item != NULL)
+-                it->item->mark_pinned = true;
+-        }
++        pin_marked_apps(wayl);
+         free(wayl->last_prompt_prefix);
+         wayl->last_prompt_prefix = prefix;
+     } else {
+@@ -856,44 +871,58 @@
+ 
+     case BIND_ACTION_DELETE_LINE:
+         *refresh = prompt_erase_all(wayl->prompt);
+-        if (*refresh)
++        if (*refresh) {
++            preserve_marks_for_query_edit(wayl);
+             matches_update(wayl->matches);
++        }
+         return true;
+ 
+     case BIND_ACTION_DELETE_PREV:
+         *refresh = prompt_erase_prev_char(wayl->prompt);
+-        if (*refresh)
++        if (*refresh) {
++            preserve_marks_for_query_edit(wayl);
+             matches_update(wayl->matches);
++        }
+         return true;
+ 
+     case BIND_ACTION_DELETE_PREV_WORD:
+         *refresh = prompt_erase_prev_word(wayl->prompt);
+-        if (*refresh)
++        if (*refresh) {
++            preserve_marks_for_query_edit(wayl);
+             matches_update(wayl->matches);
++        }
+         return true;
+ 
+     case BIND_ACTION_DELETE_LINE_BACKWARD:
+         *refresh = prompt_erase_before_cursor(wayl->prompt);
+-        if (*refresh)
++        if (*refresh) {
++            preserve_marks_for_query_edit(wayl);
+             matches_update(wayl->matches);
++        }
+         return true;
+ 
+     case BIND_ACTION_DELETE_NEXT:
+         *refresh = prompt_erase_next_char(wayl->prompt);
+-        if (*refresh)
++        if (*refresh) {
++            preserve_marks_for_query_edit(wayl);
+             matches_update(wayl->matches);
++        }
+         return true;
+ 
+     case BIND_ACTION_DELETE_NEXT_WORD:
+         *refresh = prompt_erase_next_word(wayl->prompt);
+-        if (*refresh)
++        if (*refresh) {
++            preserve_marks_for_query_edit(wayl);
+             matches_update(wayl->matches);
++        }
+         return true;
+ 
+     case BIND_ACTION_DELETE_LINE_FORWARD:
+         *refresh = prompt_erase_after_cursor(wayl->prompt);
+-        if (*refresh)
++        if (*refresh) {
++            preserve_marks_for_query_edit(wayl);
+             matches_update(wayl->matches);
++        }
+         return true;
+ 
+     case BIND_ACTION_INSERT_SELECTED: {
+@@ -901,6 +930,7 @@
+         if (match == NULL)
+             return true;
+ 
++        preserve_marks_for_query_edit(wayl);
+         prompt_erase_all(wayl->prompt);
+ 
+         if (wayl->conf->dmenu.enabled) {
+@@ -1463,8 +1493,7 @@
+     if (count == 0)
+         return;
+ 
+-    if (wayl->marked_focus)
+-        wayl->marked_focus = false;
++    preserve_marks_for_query_edit(wayl);
+     prompt_insert_chars(wayl->prompt, buf, count);
+ 
+     matches_update_incremental(wayl->matches);
+@@ -2098,6 +2127,7 @@
+     bool did_commit = false;
+     if (seat->ime.commit_pending != NULL) {
+         const char *text = seat->ime.commit_pending;
++        preserve_marks_for_query_edit(wayl);
+         prompt_insert_chars(wayl->prompt, text, strlen(text));
+         free(seat->ime.commit_pending);
+         seat->ime.commit_pending = NULL;
+@@ -4136,6 +4166,7 @@
+ void
+ wayl_clipboard_data(struct wayland *wayl, char *data, size_t size)
+ {
++    preserve_marks_for_query_edit(wayl);
+     prompt_insert_chars(wayl->prompt, data, size);
+ }
+ 

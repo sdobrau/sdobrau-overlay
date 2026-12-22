@@ -1,0 +1,49 @@
+--- a/main.c
++++ b/main.c
+@@ -75,6 +75,7 @@
+     size_t live_control_payload_len;
+     char *static_control_prefix;
+     bool live_control_prompt_replace;
++    bool live_control_message;
+ 
+     struct {
+         struct {
+@@ -1052,7 +1053,21 @@
+         if (ctx->live_control_payload) {
+             if (ctx->live_control_size < ctx->live_control_payload_len)
+                 break;
+-            if (ctx->live_control_prompt_replace) {
++            if (ctx->live_control_message) {
++                free(ctx->conf->message);
++                ctx->conf->message = NULL;
++                if (ctx->live_control_payload_len > 0) {
++                    char *text = xstrndup(
++                        ctx->live_control_buf,
++                        ctx->live_control_payload_len);
++                    ctx->conf->message = ambstoc32(text);
++                    free(text);
++                }
++                ctx->live_control_message = false;
++                render_flush_text_run_cache(ctx->render);
++                wayl_resized(ctx->wayl);
++                wayl_refresh(ctx->wayl);
++            } else if (ctx->live_control_prompt_replace) {
+                 prompt_set_text(
+                     ctx->prompt, ctx->live_control_buf,
+                     ctx->live_control_payload_len);
+@@ -1130,6 +1145,15 @@
+                     ctx->live_control_payload_len = payload_len;
+                 }
+             }
++        } else if (line[0] == 'M' && line[1] == ' ') {
++            char *endptr = NULL;
++            unsigned long payload_len =
++                strtoul(line + 2, &endptr, 10);
++            if (endptr != line + 2 && *endptr == '\0') {
++                ctx->live_control_message = true;
++                ctx->live_control_payload = true;
++                ctx->live_control_payload_len = payload_len;
++            }
+         } else if (line[0] == 'P' && line[1] == ' ') {
+             char *endptr = NULL;
+             unsigned long payload_len =

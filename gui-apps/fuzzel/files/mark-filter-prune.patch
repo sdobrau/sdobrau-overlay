@@ -1,0 +1,205 @@
+--- a/match.h
++++ b/match.h
+@@ -62,6 +62,8 @@
+ 
+ const struct match *matches_get(const struct matches *matches, size_t idx);
+ const struct match *matches_get_match(const struct matches *matches);
++bool matches_has_application(
++    const struct matches *matches, const struct application *app);
+ size_t matches_get_application_visible_count(const struct matches *matches);
+ size_t matches_get_count(const struct matches *matches); /* Matches on current page */
+ size_t matches_get_total_count(const struct matches *matches);
+--- a/match.c
++++ b/match.c
+@@ -782,6 +782,21 @@
+         : NULL;
+ }
+ 
++bool
++matches_has_application(const struct matches *matches,
++                        const struct application *app)
++{
++    if (matches == NULL || app == NULL || matches->matches == NULL)
++        return false;
++
++    const size_t count = matches->match_count;
++    for (size_t i = 0; i < count; i++) {
++        if (matches->matches[i].application == app)
++            return true;
++    }
++    return false;
++}
++
+ size_t
+ matches_get_application_visible_count(const struct matches *matches)
+ {
+--- a/dmenu.h
++++ b/dmenu.h
+@@ -17,6 +17,9 @@
+     const struct prompt *prompt, enum dmenu_mode format,
+     const char *nth_format, char nth_delim);
+ 
++char *dmenu_accepted_text(
++    const struct application *app, const char *nth_format, char nth_delim);
++
+ void dmenu_action_event(
+     const struct application *app, size_t custom_idx,
+     const char *nth_format, char nth_delim);
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -437,6 +437,25 @@
+     free(text);
+ }
+ 
++char *
++dmenu_accepted_text(const struct application *app, const char *nth_format,
++                    char nth_delim)
++{
++    if (app == NULL)
++        return NULL;
++
++    const char32_t *output = app->dmenu_input;
++    char32_t *column_output = NULL;
++    if (nth_format != NULL) {
++        column_output = nth_column(output, nth_delim, nth_format);
++        output = column_output;
++    }
++
++    char *text = ac32tombs(output);
++    free(column_output);
++    return text;
++}
++
+ bool
+ dmenu_execute(const struct application *app, ssize_t index,
+               const struct prompt *prompt, enum dmenu_mode format,
+--- a/wayland.h
++++ b/wayland.h
+@@ -121,6 +121,9 @@
+ void wayl_live_add_binding(
+     struct wayland *wayl, const char *action_id, const char *key_spec);
+ void wayl_live_clear_marks(struct wayland *wayland);
++void wayl_live_retain_marks(
++    struct wayland *wayland, struct application **new_rows, size_t new_count,
++    const char *nth_format, char nth_delim);
+ 
+ void wayl_clipboard_data(struct wayland *wayl, char *data, size_t size);
+ void wayl_clipboard_done(struct wayland *wayl);
+--- a/wayland.c
++++ b/wayland.c
+@@ -610,6 +610,22 @@
+ 
+ static void execute_selected(struct seat *seat, bool as_is, int custom_success_exit_code);
+ 
++static void
++prune_unmatched_marks(struct wayland *wayl)
++{
++    if (wayl == NULL || wayl->matches == NULL)
++        return;
++
++    tll_foreach(wayl->marked, it) {
++        struct application *app = it->item;
++        if (app == NULL || !matches_has_application(wayl->matches, app)) {
++            if (app != NULL)
++                app->marked = false;
++            tll_remove(wayl->marked, it);
++        }
++    }
++}
++
+ static bool
+ check_auto_select(struct seat *seat, bool refresh)
+ {
+@@ -663,6 +679,7 @@
+ execute_selected(struct seat *seat, bool as_is, int custom_success_exit_code)
+ {
+     struct wayland *wayl = seat->wayl;
++    prune_unmatched_marks(wayl);
+     wayl->status = EXIT;
+ 
+     const struct match *match = !as_is ? matches_get_match(wayl->matches) : NULL;
+@@ -3040,6 +3057,57 @@
+ }
+ 
+ void
++wayl_live_retain_marks(struct wayland *wayl, struct application **new_rows,
++                       size_t new_count, const char *nth_format,
++                       char nth_delim)
++{
++    if (wayl == NULL)
++        return;
++
++    size_t old_count = tll_length(wayl->marked);
++    struct application **retained =
++        old_count > 0 ? xmalloc(old_count * sizeof(retained[0])) : NULL;
++    size_t retained_count = 0;
++    tll_foreach(wayl->marked, it) {
++        struct application *old = it->item;
++        if (old == NULL) {
++            tll_remove(wayl->marked, it);
++            continue;
++        }
++
++        char *old_text = dmenu_accepted_text(old, nth_format, nth_delim);
++        old->marked = false;
++        struct application *match = NULL;
++        if (old_text != NULL) {
++            for (size_t i = 0; i < new_count; i++) {
++                struct application *candidate = new_rows[i];
++                if (candidate == NULL || candidate->marked)
++                    continue;
++                char *new_text = dmenu_accepted_text(
++                    candidate, nth_format, nth_delim);
++                bool same = new_text != NULL &&
++                            strcmp(old_text, new_text) == 0;
++                free(new_text);
++                if (same) {
++                    match = candidate;
++                    break;
++                }
++            }
++        }
++        free(old_text);
++
++        if (match != NULL) {
++            match->marked = true;
++            retained[retained_count++] = match;
++        }
++        tll_remove(wayl->marked, it);
++    }
++    for (size_t i = 0; i < retained_count; i++)
++        tll_push_back(wayl->marked, retained[i]);
++    free(retained);
++}
++
++void
+ wayl_refresh(struct wayland *wayl)
+ {
+     if (!wayl->is_configured)
+@@ -3048,6 +3116,8 @@
+     if (!wayl->ready_to_display)
+         return;
+ 
++    prune_unmatched_marks(wayl);
++
+     if (wayl->live_provider) {
+         char *text = ac32tombs(prompt_text(wayl->prompt));
+         if (text != NULL) {
+--- a/main.c
++++ b/main.c
+@@ -887,11 +887,14 @@
+     ctx->apps->visible_count = static_count + new_count;
+     mtx_unlock(&ctx->apps->lock);
+ 
++    wayl_live_retain_marks(
++        ctx->wayl, active ? new_rows : NULL, new_count,
++        ctx->conf->dmenu.accept_nth_format,
++        ctx->conf->dmenu.nth_delim);
+     free(new_rows);
+ 
+     matches_set_applications(ctx->matches, ctx->apps);
+     matches_set_live_provider(ctx->matches, active);
+-    wayl_live_clear_marks(ctx->wayl);
+     matches_update_no_delay(ctx->matches);
+     matches_selected_set(ctx->matches, 0);
+     wayl_refresh(ctx->wayl);

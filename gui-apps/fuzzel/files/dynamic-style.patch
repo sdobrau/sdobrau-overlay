@@ -1,0 +1,191 @@
+diff --git a/application.c b/application.c
+index e4cafc1..ebefcbf 100644
+--- a/application.c
++++ b/application.c
+@@ -397,6 +397,7 @@ applications_destroy(struct application_list *apps)
+         free(app->exec);
+         free(app->app_id);
+         free(app->title);
++        free(app->title_colors);
+         if (app->render_title != app->title)
+             free(app->render_title);
+         free(app->title_lowercase);
+diff --git a/application.h b/application.h
+index 3cd7e25..73246ce 100644
+--- a/application.h
++++ b/application.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <pixman.h>
+ #include <threads.h>
+ 
+@@ -67,6 +68,7 @@ struct application {
+     char *exec;
+     char *app_id;
+     char32_t *title;
++    uint32_t *title_colors; /* optional per-codepoint RRGGBBAA colors */
+     char32_t *render_title;
+     size_t index;
+ 
+diff --git a/dmenu.c b/dmenu.c
+index a2a4b3d..e240c77 100644
+--- a/dmenu.c
++++ b/dmenu.c
+@@ -2,6 +2,7 @@
+ #include "column.h"
+ #include "icon.h"
+ 
++#include <stdint.h>
+ #include <stdlib.h>
+ #include <stdbool.h>
+ #include <string.h>
+@@ -23,6 +24,49 @@
+ #include "macros.h"
+ #include "xmalloc.h"
+ 
++static uint32_t *
++parse_dmenu_colors(const char *spec, size_t spec_len, size_t title_len)
++{
++    if (spec == NULL || spec_len == 0 || title_len == 0)
++        return NULL;
++
++    char *copy = xstrndup(spec, spec_len);
++    uint32_t *colors = xcalloc(title_len, sizeof(colors[0]));
++    bool any = false;
++    char *saveptr = NULL;
++
++    for (char *token = strtok_r(copy, ",", &saveptr); token != NULL;
++         token = strtok_r(NULL, ",", &saveptr))
++    {
++        unsigned long start, end;
++        char hex[16];
++        if (sscanf(token, "%lu-%lu:%15s", &start, &end, hex) != 3)
++            continue;
++        if (start >= end || end > title_len)
++            continue;
++        const size_t hex_len = strlen(hex);
++        if (hex_len != 6 && hex_len != 8)
++            continue;
++        char *endptr = NULL;
++        const unsigned long value = strtoul(hex, &endptr, 16);
++        if (endptr == NULL || *endptr != '\0')
++            continue;
++        const uint32_t color = hex_len == 6
++            ? (uint32_t)((value << 8) | 0xff)
++            : (uint32_t)value;
++        for (unsigned long i = start; i < end; i++)
++            colors[i] = color;
++        any = true;
++    }
++
++    free(copy);
++    if (!any) {
++        free(colors);
++        return NULL;
++    }
++    return colors;
++}
++
+ void
+ dmenu_load_entries(struct application_list *applications, char delim,
+                    const char *with_nth_format, const char *match_nth_format,
+@@ -139,6 +183,8 @@ dmenu_load_entries(struct application_list *applications, char delim,
+              *  “hello world\0icon\x1ffirefox,web-browser,application-x-executable”
+              */
+             char *icon_name = NULL;
++            char *style_spec = NULL;
++            size_t style_spec_len = 0;
+             const char *extra = memchr(buffer, '\0', entry_len);
+ 
+             if (extra != NULL) {
+@@ -150,6 +196,10 @@ dmenu_load_entries(struct application_list *applications, char delim,
+                  */
+                 if (extra_len > 6 && memcmp(extra, "\0icon\x1f", 6) == 0)
+                     icon_name = xstrndup(extra + 6, delim_at - (extra + 6));
++                else if (extra_len > 7 && memcmp(extra, "\0style\x1f", 7) == 0) {
++                    style_spec_len = extra_len - 7;
++                    style_spec = xstrndup(extra + 7, style_spec_len);
++                }
+             }
+ 
+             LOG_DBG("%s (icon=%s)", buffer, icon_name);
+@@ -177,6 +227,7 @@ dmenu_load_entries(struct application_list *applications, char delim,
+              */
+             if (wline == NULL) {
+                 free(icon_name);
++                free(style_spec);
+                 app_idx++;
+                 continue;
+             }
+@@ -185,6 +236,11 @@ dmenu_load_entries(struct application_list *applications, char delim,
+                 ? xc32dup(wline)
+                 : nth_column(wline, nth_delim, with_nth_format);
+ 
++            uint32_t *title_colors = style_spec != NULL
++                ? parse_dmenu_colors(style_spec, style_spec_len, c32len(title))
++                : NULL;
++            free(style_spec);
++
+             char32_t *lowercase = xc32dup(title);
+             for (size_t i = 0; i < c32len(lowercase); i++)
+                 lowercase[i] = toc32lower(lowercase[i]);
+@@ -205,6 +261,7 @@ dmenu_load_entries(struct application_list *applications, char delim,
+                 .dmenu_match_nth = match_nth,
+                 .dmenu_match_nth_len = match_nth != NULL ? c32len(match_nth) : 0,
+                 .title = title,
++                .title_colors = title_colors,
+                 .title_lowercase = lowercase,
+                 .title_len = c32len(lowercase),
+                 .icon = {.name = icon_name},
+diff --git a/render.c b/render.c
+index c2f00ad..e2fcec0 100644
+--- a/render.c
++++ b/render.c
+@@ -1082,6 +1082,7 @@ render_match_text(pixman_image_t *pix, double *_x, double _y, double max_x,
+                   struct fcft_font *font, enum fcft_subpixel subpixel,
+                   int letter_spacing, int tabs,
+                   pixman_color_t regular_color, pixman_color_t match_color,
++                  const uint32_t *colors, bool gamma_correct,
+                   struct fcft_text_run **run)
+ {
+     int x = *_x;
+@@ -1127,6 +1128,8 @@ render_match_text(pixman_image_t *pix, double *_x, double _y, double max_x,
+         }
+     }
+ 
++    uint32_t last_style = 0;
++    pixman_color_t styled_color;
+     for (size_t i = 0; i < count; i++) {
+         if (text[clusters[i]] == U'\t') {
+             const struct fcft_glyph *space =
+@@ -1166,7 +1169,17 @@ render_match_text(pixman_image_t *pix, double *_x, double _y, double max_x,
+         }
+ 
+         x += kern != NULL ? kern[i] : 0;
+-        render_glyph(pix, glyphs[i], x, y, is_match ? &match_color : &regular_color);
++        const uint32_t style = colors != NULL && clusters[i] < c32len(text)
++            ? colors[clusters[i]] : 0;
++        if (style != 0) {
++            if (style != last_style) {
++                styled_color = rgba2pixman(gamma_correct, conf_hex_to_rgba(style));
++                last_style = style;
++            }
++            render_glyph(pix, glyphs[i], x, y, &styled_color);
++        } else {
++            render_glyph(pix, glyphs[i], x, y, is_match ? &match_color : &regular_color);
++        }
+         x += glyphs[i]->advance.x + letter_spacing;
+         y += glyphs[i]->advance.y;
+     }
+@@ -1854,6 +1867,8 @@ render_one_match_entry(struct render *render, const struct matches *matches,
+         (is_selected
+             ? render->pix_selection_match_color
+             : render->pix_match_color),
++        match->application->title_colors,
++        render->gamma_correct,
+         (is_selected
+             ? &match->application->shaped_bold
+             : &match->application->shaped));

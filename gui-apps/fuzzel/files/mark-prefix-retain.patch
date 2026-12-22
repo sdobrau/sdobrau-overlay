@@ -1,0 +1,365 @@
+--- a/application.h
++++ b/application.h
+@@ -113,6 +113,8 @@
+     bool startup_notify;
+     bool multi_select; /* entry allows multi-select in dmenu mode */
+     bool marked;       /* currently marked for multi-select */
++    bool mark_owned;   /* detached marked row owned by wayland */
++    bool mark_pinned;  /* keep marked across provider prefix changes */
+     bool live_provider; /* row supplied by the live dmenu provider */
+     unsigned count;
+     struct fcft_text_run *shaped;
+--- a/wayland.h
++++ b/wayland.h
+@@ -121,8 +121,10 @@
+ void wayl_live_add_binding(
+     struct wayland *wayl, const char *action_id, const char *key_spec);
+ void wayl_live_clear_marks(struct wayland *wayland);
+-void wayl_live_retain_marks(
+-    struct wayland *wayland, struct application **new_rows, size_t new_count,
++void wayl_marks_replace_apps(
++    struct wayland *wayland,
++    struct application **replaced_old, size_t replaced_old_count,
++    struct application **new_rows, size_t new_count,
+     const char *nth_format, char nth_delim);
+ 
+ void wayl_clipboard_data(struct wayland *wayl, char *data, size_t size);
+--- a/wayland.c
++++ b/wayland.c
+@@ -228,6 +228,7 @@
+ 
+     bool live_provider;
+     char *last_prompt_event;
++    char *last_prompt_prefix;
+ 
+     bool shm_have_abgr161616;
+     bool shm_have_xbgr161616;
+@@ -621,11 +622,63 @@
+ 
+     tll_foreach(wayl->marked, it) {
+         struct application *app = it->item;
+-        if (app == NULL || !matches_has_application(wayl->matches, app)) {
+-            if (app != NULL)
+-                app->marked = false;
++        if (app == NULL) {
+             tll_remove(wayl->marked, it);
++            continue;
++        }
++        if (app->mark_pinned ||
++            matches_has_application(wayl->matches, app))
++            continue;
++
++        app->marked = false;
++        app->mark_pinned = false;
++        bool owned = app->mark_owned;
++        app->mark_owned = false;
++        tll_remove(wayl->marked, it);
++        if (owned)
++            application_destroy(app);
++    }
++}
++
++static char *
++prompt_prefix_token(const char32_t *text)
++{
++    if (text == NULL)
++        return xstrdup("");
++
++    for (size_t i = 0; text[i] != 0; i++) {
++        if (text[i] == U':') {
++            char32_t *prefix = xcalloc(i + 2, sizeof(prefix[0]));
++            memcpy(prefix, text, (i + 1) * sizeof(prefix[0]));
++            char *result = ac32tombs(prefix);
++            free(prefix);
++            return result != NULL ? result : xstrdup("");
++        }
++        if (text[i] == U' ' || text[i] == U'\t' ||
++            text[i] == U'\n' || text[i] == U'\r')
++            break;
++    }
++    return xstrdup("");
++}
++
++static void
++update_prompt_prefix_pins(struct wayland *wayl)
++{
++    char *prefix = prompt_prefix_token(prompt_text(wayl->prompt));
++    if (wayl->last_prompt_prefix == NULL) {
++        wayl->last_prompt_prefix = prefix;
++        return;
++    }
++
++    if (strcmp(prefix, wayl->last_prompt_prefix) != 0) {
++        tll_foreach(wayl->marked, it) {
++            if (it->item != NULL)
++                it->item->mark_pinned = true;
+         }
++        free(wayl->last_prompt_prefix);
++        wayl->last_prompt_prefix = prefix;
++    } else {
++        free(prefix);
+     }
+ }
+ 
+@@ -975,6 +1028,9 @@
+             }
+             if (target != NULL) {
+                 target->marked = false;
++                target->mark_pinned = false;
++                bool owned = target->mark_owned;
++                target->mark_owned = false;
+                 idx = 0;
+                 tll_foreach(wayl->marked, it) {
+                     if (idx == wayl->marked_selected) {
+@@ -993,6 +1049,8 @@
+                     wayl->marked_pane_active = false;
+                     wayl->marked_selected = 0;
+                 }
++                if (owned)
++                    application_destroy(target);
+                 *refresh = true;
+             }
+             return true;
+@@ -1003,14 +1061,21 @@
+         if (app != NULL && app->multi_select) {
+             if (app->marked) {
+                 app->marked = false;
++                app->mark_pinned = false;
++                bool owned = app->mark_owned;
++                app->mark_owned = false;
+                 tll_foreach(wayl->marked, it) {
+                     if (it->item == app) {
+                         tll_remove(wayl->marked, it);
+                         break;
+                     }
+                 }
++                if (owned)
++                    application_destroy(app);
+             } else {
+                 app->marked = true;
++                app->mark_pinned = false;
++                app->mark_owned = false;
+                 tll_push_back(wayl->marked, app);
+             }
+             *refresh = true;
+@@ -3162,16 +3227,64 @@
+         return;
+ 
+     tll_foreach(wayl->marked, it) {
+-        if (it->item != NULL)
+-            it->item->marked = false;
++        struct application *app = it->item;
++        if (app != NULL) {
++            app->marked = false;
++            app->mark_pinned = false;
++            if (app->mark_owned) {
++                app->mark_owned = false;
++                application_destroy(app);
++            }
++        }
+         tll_remove(wayl->marked, it);
+     }
+ }
+ 
++static bool
++app_in_set(const struct application *app, struct application *const *set,
++           size_t count)
++{
++    for (size_t i = 0; i < count; i++) {
++        if (set[i] == app)
++            return true;
++    }
++    return false;
++}
++
++static struct application *
++find_replacement_mark(struct application *old, struct application **new_rows,
++                      size_t new_count, const char *nth_format,
++                      char nth_delim)
++{
++    char *old_text = dmenu_accepted_text(old, nth_format, nth_delim);
++    struct application *match = NULL;
++
++    if (old_text != NULL) {
++        for (size_t i = 0; i < new_count; i++) {
++            struct application *candidate = new_rows[i];
++            if (candidate == NULL || candidate->marked)
++                continue;
++            char *new_text =
++                dmenu_accepted_text(candidate, nth_format, nth_delim);
++            bool same =
++                new_text != NULL && strcmp(old_text, new_text) == 0;
++            free(new_text);
++            if (same) {
++                match = candidate;
++                break;
++            }
++        }
++    }
++    free(old_text);
++    return match;
++}
++
+ void
+-wayl_live_retain_marks(struct wayland *wayl, struct application **new_rows,
+-                       size_t new_count, const char *nth_format,
+-                       char nth_delim)
++wayl_marks_replace_apps(
++    struct wayland *wayl,
++    struct application **replaced_old, size_t replaced_old_count,
++    struct application **new_rows, size_t new_count,
++    const char *nth_format, char nth_delim)
+ {
+     if (wayl == NULL)
+         return;
+@@ -3187,30 +3300,51 @@
+             continue;
+         }
+ 
+-        char *old_text = dmenu_accepted_text(old, nth_format, nth_delim);
+-        old->marked = false;
+-        struct application *match = NULL;
+-        if (old_text != NULL) {
+-            for (size_t i = 0; i < new_count; i++) {
+-                struct application *candidate = new_rows[i];
+-                if (candidate == NULL || candidate->marked)
+-                    continue;
+-                char *new_text = dmenu_accepted_text(
+-                    candidate, nth_format, nth_delim);
+-                bool same = new_text != NULL &&
+-                            strcmp(old_text, new_text) == 0;
+-                free(new_text);
+-                if (same) {
+-                    match = candidate;
+-                    break;
++        if (!app_in_set(old, replaced_old, replaced_old_count)) {
++            const bool pinned = old->mark_pinned;
++            struct application *match = find_replacement_mark(
++                old, new_rows, new_count, nth_format, nth_delim);
++            if (match != NULL) {
++                old->marked = false;
++                old->mark_pinned = false;
++                match->marked = true;
++                match->mark_pinned = pinned;
++                match->mark_owned = false;
++                retained[retained_count++] = match;
++                if (old->mark_owned) {
++                    old->mark_owned = false;
++                    application_destroy(old);
+                 }
++            } else {
++                retained[retained_count++] = old;
+             }
++            tll_remove(wayl->marked, it);
++            continue;
+         }
+-        free(old_text);
+ 
++        const bool pinned = old->mark_pinned;
++        struct application *match = find_replacement_mark(
++            old, new_rows, new_count, nth_format, nth_delim);
++        old->marked = false;
++        old->mark_pinned = false;
+         if (match != NULL) {
+             match->marked = true;
++            match->mark_pinned = pinned;
++            match->mark_owned = false;
+             retained[retained_count++] = match;
++            if (old->mark_owned) {
++                old->mark_owned = false;
++                application_destroy(old);
++            }
++        } else if (pinned) {
++            if (!old->mark_owned)
++                old->mark_owned = true;
++            old->marked = true;
++            old->mark_pinned = true;
++            retained[retained_count++] = old;
++        } else if (old->mark_owned) {
++            old->mark_owned = false;
++            application_destroy(old);
+         }
+         tll_remove(wayl->marked, it);
+     }
+@@ -3262,6 +3396,7 @@
+     if (!wayl->ready_to_display)
+         return;
+ 
++    update_prompt_prefix_pins(wayl);
+     prune_unmatched_marks(wayl);
+     sync_marked_pane(wayl);
+ 
+@@ -3859,6 +3994,14 @@
+     tll_foreach(wayl->monitors, it)
+         monitor_destroy(&it->item);
+     tll_free(wayl->monitors);
++    tll_foreach(wayl->marked, it) {
++        struct application *app = it->item;
++        if (app != NULL && app->mark_owned) {
++            app->mark_owned = false;
++            application_destroy(app);
++        }
++        tll_remove(wayl->marked, it);
++    }
+     tll_free(wayl->marked);
+ 
+     tll_foreach(wayl->live_bindings, it) {
+@@ -3866,6 +4009,7 @@
+         tll_remove(wayl->live_bindings, it);
+     }
+     free(wayl->last_prompt_event);
++    free(wayl->last_prompt_prefix);
+ 
+     free(wayl->preedit.text);
+     wayl->preedit.text = NULL;
+--- a/main.c
++++ b/main.c
+@@ -887,8 +887,9 @@
+     ctx->apps->visible_count = static_count + new_count;
+     mtx_unlock(&ctx->apps->lock);
+ 
+-    wayl_live_retain_marks(
+-        ctx->wayl, active ? new_rows : NULL, new_count,
++    wayl_marks_replace_apps(
++        ctx->wayl, old_dynamic, old_dynamic_count,
++        active ? new_rows : NULL, new_count,
+         ctx->conf->dmenu.accept_nth_format,
+         ctx->conf->dmenu.nth_delim);
+     free(new_rows);
+@@ -899,8 +900,10 @@
+     matches_selected_set(ctx->matches, 0);
+     wayl_refresh(ctx->wayl);
+ 
+-    for (size_t i = 0; i < old_dynamic_count; i++)
+-        application_destroy(old_dynamic[i]);
++    for (size_t i = 0; i < old_dynamic_count; i++) {
++        if (!old_dynamic[i]->mark_owned)
++            application_destroy(old_dynamic[i]);
++    }
+     free(old_dynamic);
+ }
+ 
+@@ -987,6 +990,10 @@
+     ctx->apps->visible_count = kept_count + new_count;
+     mtx_unlock(&ctx->apps->lock);
+ 
++    wayl_marks_replace_apps(
++        ctx->wayl, old_removed, old_removed_count, new_rows, new_count,
++        ctx->conf->dmenu.accept_nth_format,
++        ctx->conf->dmenu.nth_delim);
+     free(new_rows);
+ 
+     matches_set_applications(ctx->matches, ctx->apps);
+@@ -1001,8 +1008,10 @@
+     free(selected_id);
+     wayl_refresh(ctx->wayl);
+ 
+-    for (size_t i = 0; i < old_removed_count; i++)
+-        application_destroy(old_removed[i]);
++    for (size_t i = 0; i < old_removed_count; i++) {
++        if (!old_removed[i]->mark_owned)
++            application_destroy(old_removed[i]);
++    }
+     free(old_removed);
+ }
+ 

@@ -1,0 +1,183 @@
+--- a/match.c
++++ b/match.c
+@@ -112,10 +112,36 @@
+     return isc32space(prev);
+ }
+ 
++/*
++ * Prefix tokens are "<letters>:" (e.g. "sw:", "et:").  They are anchored
++ * to the start of the haystack instead of being allowed to match anywhere.
++ * Limit the prefix to 3 characters so URL schemes such as "https:" are not
++ * mistaken for prefix tokens.
++ */
++static bool
++is_prefix_token(const char32_t *tok, size_t tok_len)
++{
++    if (tok_len < 2 || tok_len > 4 || tok[tok_len - 1] != U':')
++        return false;
++
++    for (size_t i = 0; i < tok_len - 1; i++) {
++        if (tok[i] < U'a' || tok[i] > U'z')
++            return false;
++    }
++
++    return true;
++}
++
+ static char32_t *
+ match_exact(const char32_t *haystack, size_t haystack_len,
+             const char32_t *needle, size_t needle_len)
+ {
++    if (is_prefix_token(needle, needle_len)) {
++        return haystack_len >= needle_len &&
++            memcmp(haystack, needle, needle_len * sizeof(char32_t)) == 0
++            ? (char32_t *)haystack : NULL;
++    }
++
+     return memmem(haystack, haystack_len * sizeof(char32_t),
+                   needle, needle_len * sizeof(char32_t));
+ }
+@@ -126,6 +152,28 @@
+           struct match_substring **pos, size_t *pos_count,
+           enum matched_type *match_type)
+ {
++    if (is_prefix_token(needle, needle_len)) {
++        if (haystack_len < needle_len ||
++            memcmp(haystack, needle, needle_len * sizeof(char32_t)) != 0)
++        {
++            if (match_type != NULL)
++                *match_type = MATCHED_NONE;
++            return;
++        }
++
++        if (pos != NULL) {
++            assert(pos_count != NULL);
++            (*pos_count)++;
++            *pos = xreallocarray(*pos, *pos_count, sizeof((*pos)[0]));
++            (*pos)[*pos_count - 1].start = 0;
++            (*pos)[*pos_count - 1].len = needle_len;
++        }
++
++        if (match_type != NULL)
++            *match_type = MATCHED_EXACT;
++        return;
++    }
++
+     const char32_t *const needle_end = &needle[needle_len];
+     const char32_t *const haystack_end = &haystack[haystack_len];
+ 
+@@ -236,6 +284,9 @@
+     if (matches->mode != MATCH_MODE_FUZZY)
+         return NULL;
+ 
++    if (is_prefix_token(pat, pat_len))
++        return NULL;
++
+     if (pat_len < matches->fuzzy_min_length)
+         return NULL;
+ 
+@@ -1534,46 +1585,65 @@
+     LOG_DBG("match update begin");
+ 
+     char32_t *copy = xc32dup(ptext);
++    for (char32_t *p = copy; *p != U'\0'; p++)
++        *p = toc32lower(*p);
++
+     char32_t **tokens = xmalloc(sizeof(tokens[0]));
+     size_t *tok_lengths = xmalloc(sizeof(tok_lengths[0]));
+-    size_t tok_count = 1;
+-    tokens[0] = copy;
+-    tok_lengths[0] = 0;
+-
+-    for (char32_t *p = copy; *p != U'\0'; p++) {
+-        if (*p != U' ') {
+-            *p = toc32lower(*p);
+-            tok_lengths[tok_count - 1]++;
+-            continue;
++    size_t tok_count = 0;
++
++    for (char32_t *p = copy; *p != U'\0';) {
++        while (*p == U' ')
++            p++;
++        if (*p == U'\0')
++            break;
++
++        char32_t *start = p;
++        while (*p != U'\0' && *p != U' ')
++            p++;
++        const size_t len = p - start;
++
++        /* Split "sw:foo" into the anchored token "sw:" and "foo" */
++        size_t prefix_len = 0;
++        if (len > 2) {
++            for (size_t i = 0; i < len; i++) {
++                if (start[i] == U':') {
++                    bool valid = i > 0 && i <= 3 && i + 1 < len;
++                    for (size_t j = 0; valid && j < i; j++)
++                        valid = start[j] >= U'a' && start[j] <= U'z';
++                    if (valid)
++                        prefix_len = i + 1;
++                    break;
++                }
++            }
+         }
+ 
+-        *p = U'\0';
+-        if ((ptrdiff_t)(p - tokens[tok_count - 1]) == 0) {
+-            /* Collapse multiple spaces */
+-            tokens[tok_count - 1] = p + 1;
+-        } else {
+-            tok_count++;
++        const size_t slice_count = prefix_len > 0 ? 2 : 1;
++        for (size_t s = 0; s < slice_count; s++) {
++            const char32_t *slice = start;
++            size_t slice_len = len;
++            if (slice_count == 2) {
++                if (s == 0) {
++                    slice = start;
++                    slice_len = prefix_len;
++                } else {
++                    slice = start + prefix_len;
++                    slice_len = len - prefix_len;
++                }
++            }
+ 
+-            tokens = xreallocarray(tokens, tok_count, sizeof(tokens[0]));
++            char32_t *tok = xcalloc(slice_len + 1, sizeof(tok[0]));
++            memcpy(tok, slice, slice_len * sizeof(tok[0]));
+ 
++            tokens = xreallocarray(tokens, tok_count + 1, sizeof(tokens[0]));
+             tok_lengths = xreallocarray(
+-                tok_lengths, tok_count, sizeof(tok_lengths[0]));
+-
+-            tokens[tok_count - 1] = p + 1;
+-            tok_lengths[tok_count - 1] = 0;
++                tok_lengths, tok_count + 1, sizeof(tok_lengths[0]));
++            tokens[tok_count] = tok;
++            tok_lengths[tok_count] = slice_len;
++            tok_count++;
+         }
+     }
+ 
+-    if (tokens[tok_count - 1][0] == U'\0') {
+-        /* Don’t count trailing spaces as a token */
+-        tok_count--;
+-    }
+-
+-#if defined(_DEBUG)
+-    for (size_t i = 0; i < tok_count; i++)
+-        assert(c32len(tokens[i]) == tok_lengths[i]);
+-#endif
+-
+     const size_t search_count =
+         incremental ? matches->match_count : matches->matches_size;
+ 
+@@ -1667,6 +1737,8 @@
+     if (matches->selected >= matches->match_count && matches->selected > 0)
+         matches->selected = matches->match_count - 1;
+ 
++    for (size_t i = 0; i < tok_count; i++)
++        free(tokens[i]);
+     free(tok_lengths);
+     free(tokens);
+     free(copy);

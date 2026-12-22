@@ -1,0 +1,87 @@
+--- a/main.c
++++ b/main.c
+@@ -55,6 +55,7 @@
+     struct render *render;
+     struct matches *matches;
+     struct application_list *apps;
++    struct prompt *prompt;
+ 
+     icon_theme_list_t *themes;
+     int icon_size;
+@@ -73,6 +74,7 @@
+     bool live_control_payload;
+     size_t live_control_payload_len;
+     char *static_control_prefix;
++    bool live_control_prompt_replace;
+ 
+     struct {
+         struct {
+@@ -1037,7 +1039,14 @@
+         if (ctx->live_control_payload) {
+             if (ctx->live_control_size < ctx->live_control_payload_len)
+                 break;
+-            if (ctx->static_control_prefix != NULL) {
++            if (ctx->live_control_prompt_replace) {
++                prompt_set_text(
++                    ctx->prompt, ctx->live_control_buf,
++                    ctx->live_control_payload_len);
++                ctx->live_control_prompt_replace = false;
++                matches_update_no_delay(ctx->matches);
++                wayl_refresh(ctx->wayl);
++            } else if (ctx->static_control_prefix != NULL) {
+                 context_replace_static_rows(
+                     ctx, ctx->static_control_prefix,
+                     ctx->live_control_buf,
+@@ -1107,6 +1116,15 @@
+                     ctx->live_control_payload = true;
+                     ctx->live_control_payload_len = payload_len;
+                 }
++            }
++        } else if (line[0] == 'P' && line[1] == ' ') {
++            char *endptr = NULL;
++            unsigned long payload_len =
++                strtoul(line + 2, &endptr, 10);
++            if (endptr != line + 2 && *endptr == '\0') {
++                ctx->live_control_prompt_replace = true;
++                ctx->live_control_payload = true;
++                ctx->live_control_payload_len = payload_len;
+             }
+         } else if (line[0] != '\0') {
+             LOG_WARN("unknown live control command: %s", line);
+@@ -2648,6 +2666,7 @@
+         .render = render,
+         .matches = matches,
+         .apps = apps,
++        .prompt = prompt,
+         .themes = &themes,
+         .icon_lock = &icon_lock,
+         .select_initial = select,
+--- a/prompt.c
++++ b/prompt.c
+@@ -215,6 +215,16 @@
+ }
+ 
+ bool
++prompt_set_text(struct prompt *prompt, const char *text, size_t len)
++{
++    prompt_erase_all(prompt);
++    if (len > 0)
++        prompt_insert_chars(prompt, text, len);
++    prompt->cursor = c32len(prompt->text);
++    return true;
++}
++
++bool
+ prompt_erase_next_char(struct prompt *prompt)
+ {
+     if (prompt->cursor >= c32len(prompt->text))
+--- a/prompt.h
++++ b/prompt.h
+@@ -26,6 +26,7 @@
+ bool prompt_cursor_next_word(struct prompt *prompt);
+ 
+ bool prompt_erase_all(struct prompt *prompt);
++bool prompt_set_text(struct prompt *prompt, const char *text, size_t len);
+ bool prompt_erase_next_char(struct prompt *prompt);
+ bool prompt_erase_prev_char(struct prompt *prompt);
+ bool prompt_erase_next_word(struct prompt *prompt);

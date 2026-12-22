@@ -1,0 +1,317 @@
+--- a/main.c
++++ b/main.c
+@@ -76,6 +76,9 @@
+     char *static_control_prefix;
+     bool live_control_prompt_replace;
+     bool live_control_message;
++    bool live_control_prompt_badge;
++    size_t live_control_badge_pos;
++    size_t live_control_badge_hide;
+ 
+     struct {
+         struct {
+@@ -1067,6 +1070,14 @@
+                 render_flush_text_run_cache(ctx->render);
+                 wayl_resized(ctx->wayl);
+                 wayl_refresh(ctx->wayl);
++            } else if (ctx->live_control_prompt_badge) {
++                prompt_set_badge(
++                    ctx->prompt, ctx->live_control_buf,
++                    ctx->live_control_payload_len,
++                    ctx->live_control_badge_pos,
++                    ctx->live_control_badge_hide);
++                ctx->live_control_prompt_badge = false;
++                wayl_refresh(ctx->wayl);
+             } else if (ctx->live_control_prompt_replace) {
+                 prompt_set_text(
+                     ctx->prompt, ctx->live_control_buf,
+@@ -1154,6 +1165,25 @@
+                 ctx->live_control_payload = true;
+                 ctx->live_control_payload_len = payload_len;
+             }
++        } else if (line[0] == 'N' && line[1] == ' ') {
++            char *endptr = NULL;
++            unsigned long pos = strtoul(line + 2, &endptr, 10);
++            if (endptr != line + 2 && *endptr == ' ') {
++                char *pos_end = endptr;
++                unsigned long hide = strtoul(pos_end + 1, &endptr, 10);
++                if (endptr != pos_end + 1 && *endptr == ' ') {
++                    char *len_start = endptr + 1;
++                    unsigned long payload_len =
++                        strtoul(len_start, &endptr, 10);
++                    if (endptr != len_start && *endptr == '\0') {
++                        ctx->live_control_prompt_badge = true;
++                        ctx->live_control_badge_pos = pos;
++                        ctx->live_control_badge_hide = hide;
++                        ctx->live_control_payload = true;
++                        ctx->live_control_payload_len = payload_len;
++                    }
++                }
++            }
+         } else if (line[0] == 'P' && line[1] == ' ') {
+             char *endptr = NULL;
+             unsigned long payload_len =
+--- a/prompt.c
++++ b/prompt.c
+@@ -13,6 +13,9 @@
+ 
+ struct prompt {
+     char32_t *prompt;
++    char32_t *badge;
++    size_t badge_pos;
++    size_t badge_hide;
+     char32_t *placeholder;
+     char32_t *text;
+     size_t cursor;
+@@ -27,6 +30,9 @@
+     struct prompt *prompt = xmalloc(sizeof(*prompt));
+     *prompt = (struct prompt) {
+         .prompt = xc32dup(prompt_text),
++        .badge = xcalloc(1, sizeof(char32_t)),
++        .badge_pos = 0,
++        .badge_hide = 0,
+         .placeholder = xc32dup(placeholder),
+         .text = have_initial_text ? xc32dup(text) : xcalloc(1, sizeof(char32_t)),
+         .cursor = have_initial_text ? c32len(text) : 0,
+@@ -42,6 +48,7 @@
+         return;
+ 
+     free(prompt->prompt);
++    free(prompt->badge);
+     free(prompt->placeholder);
+     free(prompt->text);
+     free(prompt);
+@@ -72,6 +79,24 @@
+ }
+ 
+ const char32_t *
++prompt_badge(const struct prompt *prompt)
++{
++    return prompt->badge;
++}
++
++size_t
++prompt_badge_pos(const struct prompt *prompt)
++{
++    return prompt->badge_pos;
++}
++
++size_t
++prompt_badge_hide(const struct prompt *prompt)
++{
++    return prompt->badge_hide;
++}
++
++const char32_t *
+ prompt_placeholder(const struct prompt *prompt)
+ {
+     return prompt->placeholder;
+@@ -205,6 +230,21 @@
+     return true;
+ }
+ 
++bool
++prompt_set_badge(
++    struct prompt *prompt, const char *text, size_t len,
++    size_t pos, size_t hide)
++{
++    free(prompt->badge);
++    size_t wlen = len > 0 ? mbsntoc32(NULL, text, len, 0) : 0;
++    prompt->badge = xcalloc(wlen + 1, sizeof(char32_t));
++    if (len > 0)
++        mbsntoc32(prompt->badge, text, len, wlen + 1);
++    prompt->badge_pos = pos;
++    prompt->badge_hide = hide;
++    return true;
++}
++
+ bool
+ prompt_erase_all(struct prompt *prompt)
+ {
+--- a/prompt.h
++++ b/prompt.h
+@@ -14,6 +14,9 @@
+ void prompt_insert_chars(struct prompt *prompt, const char *text, size_t len);
+ 
+ const char32_t *prompt_prompt(const struct prompt *prompt);
++const char32_t *prompt_badge(const struct prompt *prompt);
++size_t prompt_badge_pos(const struct prompt *prompt);
++size_t prompt_badge_hide(const struct prompt *prompt);
+ const char32_t *prompt_placeholder(const struct prompt *prompt);
+ const char32_t *prompt_text(const struct prompt *prompt);
+ size_t prompt_cursor(const struct prompt *prompt);
+@@ -26,6 +29,9 @@
+ bool prompt_cursor_next_word(struct prompt *prompt);
+ 
+ bool prompt_erase_all(struct prompt *prompt);
++bool prompt_set_badge(
++    struct prompt *prompt, const char *text, size_t len,
++    size_t pos, size_t hide);
+ bool prompt_set_text(struct prompt *prompt, const char *text, size_t len);
+ bool prompt_erase_next_char(struct prompt *prompt);
+ bool prompt_erase_prev_char(struct prompt *prompt);
+--- a/render.c
++++ b/render.c
+@@ -469,18 +469,22 @@
+ }
+ 
+ static void
+-adjust_input_glyph_offset(struct render *render, const struct prompt *prompt,
+-                          size_t count,
++adjust_input_glyph_offset(struct render *render,
++                          size_t cursor_location, size_t count,
+                           const struct fcft_glyph *glyphs[static count],
+                           long kerning[static count],
+                           int start_x, int max_x)
+ {
+     struct fcft_font *font = render->font;
+-    const size_t cursor_location = prompt_cursor(prompt);
+ 
+     if (cursor_location == 0)
+         render->input_glyph_offset = 0;
+ 
++    if (count == 0) {
++        render->input_glyph_offset = 0;
++        return;
++    }
++
+     /* Clamp to input string's length */
+     render->input_glyph_offset = min(render->input_glyph_offset, count - 1);
+ 
+@@ -867,19 +871,58 @@
+          render->conf->colors.selection.a == 1.)
+         ? render->subpixel : FCFT_SUBPIXEL_NONE;
+ 
+-    const struct fcft_glyph *input_glyphs[text_len];
+-    long input_kerning[text_len];
++    const bool use_password = conf->password_mode.enabled && !use_placeholder;
++    const char32_t *render_text = ptext;
++    size_t render_len = text_len;
++    size_t render_cursor_location = cursor_location;
++    char32_t *badge_display = NULL;
++    size_t badge_start = 0;
++    size_t badge_display_len = 0;
++
++    if (!use_placeholder && !use_password && text_len > 0) {
++        const char32_t *pbadge = prompt_badge(prompt);
++        const size_t badge_len = c32len(pbadge);
++        const size_t badge_pos = min(prompt_badge_pos(prompt), text_len);
++        const size_t badge_hide =
++            min(prompt_badge_hide(prompt), text_len - badge_pos);
++        if (badge_len > 0) {
++            render_len = text_len - badge_hide + badge_len;
++            badge_display = xcalloc(
++                render_len + 1, sizeof(char32_t));
++            size_t di = 0;
++            for (size_t i = 0; i < badge_pos; i++)
++                badge_display[di++] = ptext[i];
++            badge_start = di;
++            badge_display_len = badge_len;
++            for (size_t i = 0; i < badge_len; i++)
++                badge_display[di++] = pbadge[i];
++            for (size_t i = badge_pos + badge_hide; i < text_len; i++)
++                badge_display[di++] = ptext[i];
++            if (cursor_location <= badge_pos)
++                render_cursor_location = cursor_location;
++            else if (cursor_location <= badge_pos + badge_hide)
++                render_cursor_location = badge_pos + badge_display_len;
++            else
++                render_cursor_location =
++                    cursor_location - badge_hide + badge_len;
++            render_text = badge_display;
++        }
++    }
+ 
+-    {
+-        const bool use_password = conf->password_mode.enabled && !use_placeholder;
++    const struct fcft_glyph *input_glyphs[render_len];
++    long input_kerning[render_len];
+ 
+-        for (size_t i = 0; i < text_len; i++) {
+-            char32_t wc = use_password ? conf->password_mode.character : ptext[i];
++    {
++        for (size_t i = 0; i < render_len; i++) {
++            char32_t wc =
++                use_password ? conf->password_mode.character : render_text[i];
+             input_glyphs[i] = fcft_rasterize_char_utf32(font, wc, subpixel);
+             if (i == 0 || use_password)
+                 input_kerning[i] = 0;
+             else
+-                fcft_kerning(font, ptext[i - 1], ptext[i], &input_kerning[i], NULL);
++                fcft_kerning(
++                    font, render_text[i - 1], render_text[i],
++                    &input_kerning[i], NULL);
+         }
+     }
+ 
+@@ -984,14 +1027,14 @@
+      * always visible.
+      */
+     adjust_input_glyph_offset(
+-        render, prompt, !use_placeholder ? text_len : 0,
++        render, render_cursor_location, render_len,
+         input_glyphs, input_kerning, x, max_x);
+ 
+     /* Cursor, if right after the prompt. In all other cases, the
+      * cursor will be rendered by the loop below */
+     const bool is_hidden_pwd =
+         conf->password_mode.enabled && conf->password_mode.character == U'\0';
+-    if (cursor_location == render->input_glyph_offset || is_hidden_pwd) {
++    if (render_cursor_location == render->input_glyph_offset || is_hidden_pwd) {
+         update_cursor_rect(render, x, y);
+         if (have_preedit && !is_hidden_pwd) {
+             x = render_preedit_at_cursor(
+@@ -1025,8 +1068,8 @@
+             const int next_cluster = i + 1 < input_run->count
+                 ? input_run->cluster[i + 1] : INT_MAX;
+ 
+-            if (cursor_location > cur_cluster &&
+-                cursor_location <= next_cluster)
++            if (render_cursor_location > cur_cluster &&
++                render_cursor_location <= next_cluster)
+             {
+                 render_cursor(render, x, y, buf->pix[0]);
+             }
+@@ -1034,7 +1077,7 @@
+     } else {
+         char32_t prev = 0;
+ 
+-        for (size_t i = render->input_glyph_offset; i < text_len; i++) {
++        for (size_t i = render->input_glyph_offset; i < render_len; i++) {
+             if (conf->password_mode.enabled &&
+                 conf->password_mode.character == U'\0' &&
+                 !use_placeholder)
+@@ -1059,16 +1102,23 @@
+             if (x + pixels_needed > max_x)
+                 goto out;
+ 
++            const bool is_badge =
++                badge_display != NULL &&
++                i >= badge_start &&
++                i < badge_start + badge_display_len;
+             render_glyph(
+                 buf->pix[0], glyph, x, y,
+                 use_placeholder
+                     ? &render->pix_placeholder_color
+-                    : &render->pix_input_color);
++                    : (is_badge
++                       ? &render->pix_prompt_color
++                       : &render->pix_input_color));
+             x += glyph->advance.x;
+             x += pt_or_px_as_pixels(render, &render->conf->letter_spacing);
+ 
+             /* Cursor */
+-            if (cursor_location > 0 && cursor_location - 1 == i) {
++            if (render_cursor_location > 0 &&
++                render_cursor_location - 1 == i) {
+                 update_cursor_rect(render, x, y);
+                 if (have_preedit) {
+                     x = render_preedit_at_cursor(
+@@ -1084,6 +1134,7 @@
+     }
+ 
+ out:
++    free(badge_display);
+     if (render->prompt_text_run == NULL)
+         render->prompt_text_run = prompt_run;
+     else if (prompt_run != render->prompt_text_run)
