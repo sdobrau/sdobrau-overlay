@@ -1,0 +1,11 @@
+[Unit]
+Description=Per-workspace tiling layouts for sway
+
+[Service]
+ExecStart=/usr/bin/swaytiles --wait
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=default.target

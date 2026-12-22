@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>your.email@example.com</email>
+		<name>Your Name</name>
+	</maintainer>
+	<longdescription lang="en">
+		Per-workspace tiling layouts for sway.
+	</longdescription>
+	<upstream>
+		<remote-id type="github">sertacartun/swaytiles</remote-id>
+		<bugs-to>https://github.com/sertacartun/swaytiles/issues</bugs-to>
+	</upstream>
+</pkgmetadata>
