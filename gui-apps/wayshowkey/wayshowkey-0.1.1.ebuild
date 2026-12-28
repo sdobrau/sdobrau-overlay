@@ -5,7 +5,7 @@ EAPI=8
 
 inherit meson
 
-DESCRIPTION="Display key presses on screen in Wayland compositors supporting wlr-layer-shell"
+DESCRIPTION="Display key presses on screen in Wayland compositors supporting wlr-layer-shell (With patch for better region support)"
 HOMEPAGE="https://github.com/DreamMaoMao/wayshowkey"
 
 MY_COMMIT="429b73e5b2d959e816301ecb33cb0e1a95e4bcd7"
@@ -15,6 +15,7 @@ S="${WORKDIR}/wayshowkey-${MY_COMMIT}"
 LICENSE="GPL-3+ MIT"
 SLOT="0"
 KEYWORDS="~amd64"
+IUSE="geometry"
 
 RDEPEND="
 	dev-libs/libinput:0=
@@ -31,6 +32,13 @@ BDEPEND="
 	virtual/pkgconfig
 "
 
+src_prepare() {
+	if use geometry; then
+		eapply "${FILESDIR}/${PN}-region-geometry.patch"
+	fi
+	default
+}
+
 src_install() {
 	meson_src_install
 
@@ -45,4 +53,7 @@ pkg_postinst() {
 	elog "The setuid bit must be preserved by your filesystem (not mounted nosuid)."
 	elog "Example sway binding:"
 	elog "  bindsym \$mod+Shift+k exec wayshowkey -a bottom -a right -F 'Sans Bold 30' -s '#B5B520ff' -t 500"
+	if use geometry; then
+		elog "Region geometry support (-g x,y WxH) enabled via USE=geometry."
+	fi
 }

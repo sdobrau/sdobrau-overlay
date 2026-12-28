@@ -9,6 +9,9 @@
 		Displays key presses and mouse actions on screen in Wayland
 		compositors that support the wlr_layer_shell_v1 protocol.
 	</longdescription>
+	<use>
+		<flag name="geometry">Enable region geometry support (-g x,y WxH)</flag>
+	</use>
 	<upstream>
 		<remote-id type="github">DreamMaoMao/wayshowkey</remote-id>
 		<bugs-to>https://github.com/DreamMaoMao/wayshowkey/issues</bugs-to>
