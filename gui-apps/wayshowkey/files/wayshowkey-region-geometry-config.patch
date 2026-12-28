@@ -1,0 +1,511 @@
+diff --git a/protocols/meson.build b/protocols/meson.build
+index fb7ce6a..496a43e 100644
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -12,6 +12,7 @@ endif
+ 
+ protocols = [
+ 	[wl_protocol_dir, 'stable/xdg-shell/xdg-shell.xml'],
++	[wl_protocol_dir, 'unstable/xdg-output/xdg-output-unstable-v1.xml'],
+ 	['wlr-layer-shell-unstable-v1.xml'],
+ ]
+ 
+diff --git a/src/app.c b/src/app.c
+index bda36ba..2ac3e03 100644
+--- a/src/app.c
++++ b/src/app.c
+@@ -116,7 +116,8 @@ static void run_event_loop(struct wayshowkey_state *state) {
+ 			break;
+ 		clock_gettime(CLOCK_MONOTONIC, &now);
+ 
+-		if (wayshowkey_history_trim(state, state->config.max_width))
++		if (wayshowkey_history_trim(
++				state, wayshowkey_config_effective_max_width(&state->config)))
+ 			wayshowkey_request_render(state);
+ 
+ 		if (poll_fds[0].revents & POLLIN) {
+diff --git a/src/app.h b/src/app.h
+index ea213a3..15184be 100644
+--- a/src/app.h
++++ b/src/app.h
+@@ -27,6 +27,7 @@ struct wayshowkey_state {
+ 	struct wl_seat *seat;
+ 	struct wl_keyboard *keyboard;
+ 	struct zwlr_layer_shell_v1 *layer_shell;
++	struct zxdg_output_manager_v1 *xdg_output_manager;
+ 
+ 	struct wl_surface *keys_surface;
+ 	struct zwlr_layer_surface_v1 *keys_layer_surface;
+@@ -42,6 +43,9 @@ struct wayshowkey_state {
+ 
+ 	struct wayshowkey_output *output;
+ 	struct wayshowkey_output *outputs;
++	struct wayshowkey_output *region_output;
++	int region_right_offset;
++	int region_bottom_offset;
+ 	int screen_width;
+ 	int screen_height;
+ 
+diff --git a/src/config.c b/src/config.c
+index bff3cdf..523ec77 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -38,7 +38,8 @@ static void print_usage(FILE *stream) {
+ 	fprintf(stream,
+ 			"usage: wayshowkey [-c config] [-s #RRGGBB[AA]] [-F font]\n"
+ 			"\t[-t timeout] [-a top|left|right|bottom] [-m margin] [-M]\n"
+-			"\t[-H mouse_height] [-o output] [-l max_pixel_width]\n");
++			"\t[-H mouse_height] [-o output] [-l max_pixel_width]\n"
++			"\t[-g x,y WxH]\n");
+ }
+ 
+ void wayshowkey_config_init(struct wayshowkey_config *config) {
+@@ -87,6 +88,12 @@ static bool parse_integer(const char *value, int *result) {
+ 	return true;
+ }
+ 
++static bool parse_region(const char *value, int *x, int *y, int *width,
++						 int *height) {
++	return sscanf(value, "%d,%d %dx%d", x, y, width, height) == 4 &&
++		   *width > 0 && *height > 0;
++}
++
+ static bool parse_boolean(const char *value, bool *result) {
+ 	if (strcasecmp(value, "true") == 0 || strcasecmp(value, "yes") == 0 ||
+ 		strcasecmp(value, "on") == 0 || strcmp(value, "1") == 0) {
+@@ -168,6 +175,11 @@ static bool config_set_option(struct wayshowkey_config *config, const char *key,
+ 		ok = parse_integer(value, &config->mouse_height);
+ 		if (ok && config->mouse_height < 1)
+ 			config->mouse_height = 96;
++	} else if (strcmp(key, "geometry") == 0) {
++		ok = parse_region(value, &config->region_x, &config->region_y,
++						  &config->region_width, &config->region_height);
++		if (ok)
++			config->has_region = true;
+ 	} else {
+ 		fprintf(stderr, "%s:%u: unknown option '%s'\n", path, line_no, key);
+ 		return false;
+@@ -308,7 +320,7 @@ wayshowkey_config_parse(struct wayshowkey_config *config, int argc,
+ 
+ 	int option;
+ 	bool cli_anchor_seen = false;
+-	while ((option = getopt(argc, argv, "hc:s:F:t:a:m:o:l:MH:")) != -1) {
++	while ((option = getopt(argc, argv, "hc:s:F:t:a:m:o:l:MH:g:")) != -1) {
+ 		switch (option) {
+ 		case 'h':
+ 			print_usage(stdout);
+@@ -356,6 +368,15 @@ wayshowkey_config_parse(struct wayshowkey_config *config, int argc,
+ 		case 'o':
+ 			fprintf(stderr, "-o is unimplemented\n");
+ 			return WAYSHOWKEY_CONFIG_EXIT_SUCCESS;
++		case 'g':
++			if (!parse_region(optarg, &config->region_x, &config->region_y,
++							  &config->region_width,
++							  &config->region_height)) {
++				fprintf(stderr, "Invalid region geometry: %s\n", optarg);
++				return WAYSHOWKEY_CONFIG_EXIT_FAILURE;
++			}
++			config->has_region = true;
++			break;
+ 		default:
+ 			print_usage(stderr);
+ 			return WAYSHOWKEY_CONFIG_EXIT_FAILURE;
+@@ -365,3 +386,16 @@ wayshowkey_config_parse(struct wayshowkey_config *config, int argc,
+ 	config->foreground = derive_foreground_color(config->accent);
+ 	return WAYSHOWKEY_CONFIG_OK;
+ }
++
++int wayshowkey_config_effective_max_width(
++	const struct wayshowkey_config *config) {
++	int width = config->max_width > 0 ? config->max_width : 800;
++	if (config->has_region) {
++		int available = config->region_width - 2 * config->margin;
++		if (available < 1)
++			available = 1;
++		if (width > available)
++			width = available;
++	}
++	return width;
++}
+diff --git a/src/config.h b/src/config.h
+index df19bf2..ab1c6af 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -20,6 +20,11 @@ struct wayshowkey_config {
+ 	int max_width;
+ 	int mouse_height;
+ 	int margin;
++	bool has_region;
++	int region_x;
++	int region_y;
++	int region_width;
++	int region_height;
+ 	unsigned int anchor;
+ 	bool show_mouse;
+ };
+@@ -34,5 +39,7 @@ void wayshowkey_config_init(struct wayshowkey_config *config);
+ enum wayshowkey_config_result
+ wayshowkey_config_parse(struct wayshowkey_config *config, int argc,
+ 						char *argv[]);
++int wayshowkey_config_effective_max_width(
++	const struct wayshowkey_config *config);
+ 
+ #endif
+diff --git a/src/display/display.c b/src/display/display.c
+index 09badf2..4255d89 100644
+--- a/src/display/display.c
++++ b/src/display/display.c
+@@ -171,6 +171,9 @@ static void output_geometry(void *data, struct wl_output *output, int32_t x,
+ 							const char *make, const char *model,
+ 							int32_t transform) {
+ 	struct wayshowkey_output *wayshowkey_output = data;
++	wayshowkey_output->x = x;
++	wayshowkey_output->y = y;
++	wayshowkey_output->transform = transform;
+ 	wayshowkey_output->subpixel = subpixel;
+ }
+ 
+@@ -195,6 +198,54 @@ static const struct wl_output_listener output_listener = {
+ 	.scale = output_scale,
+ };
+ 
++static void xdg_output_logical_position(void *data,
++										struct zxdg_output_v1 *xdg_output,
++										int32_t x, int32_t y) {
++	struct wayshowkey_output *output = data;
++	output->logical_x = x;
++	output->logical_y = y;
++}
++
++static void xdg_output_logical_size(void *data,
++									struct zxdg_output_v1 *xdg_output,
++									int32_t width, int32_t height) {
++	struct wayshowkey_output *output = data;
++	output->logical_width = width;
++	output->logical_height = height;
++}
++
++static void xdg_output_done(void *data, struct zxdg_output_v1 *xdg_output) {
++}
++
++static void xdg_output_name(void *data, struct zxdg_output_v1 *xdg_output,
++							const char *name) {
++}
++
++static void xdg_output_description(void *data,
++								   struct zxdg_output_v1 *xdg_output,
++								   const char *description) {
++}
++
++static const struct zxdg_output_v1_listener xdg_output_listener = {
++	.logical_position = xdg_output_logical_position,
++	.logical_size = xdg_output_logical_size,
++	.done = xdg_output_done,
++	.name = xdg_output_name,
++	.description = xdg_output_description,
++};
++
++static void attach_xdg_output(struct wayshowkey_state *state,
++							  struct wayshowkey_output *output) {
++	if (!state->xdg_output_manager || output->xdg_output)
++		return;
++	output->xdg_output = zxdg_output_manager_v1_get_xdg_output(
++		state->xdg_output_manager, output->output);
++	if (output->xdg_output) {
++		zxdg_output_v1_add_listener(output->xdg_output,
++									&xdg_output_listener, output);
++	}
++}
++
+ static void registry_global(void *data, struct wl_registry *registry,
+ 							uint32_t name, const char *interface,
+ 							uint32_t version) {
+@@ -209,6 +260,13 @@ static void registry_global(void *data, struct wl_registry *registry,
+ 	} else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
+ 		state->layer_shell =
+ 			wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 1);
++	} else if (strcmp(interface, zxdg_output_manager_v1_interface.name) ==
++			   0) {
++		state->xdg_output_manager = wl_registry_bind(
++			registry, name, &zxdg_output_manager_v1_interface, 1);
++		for (struct wayshowkey_output *output = state->outputs; output;
++			 output = output->next)
++			attach_xdg_output(state, output);
+ 	} else if (strcmp(interface, wl_output_interface.name) == 0) {
+ 		struct wayshowkey_output *output =
+ 			calloc(1, sizeof(struct wayshowkey_output));
+@@ -224,6 +282,7 @@ static void registry_global(void *data, struct wl_registry *registry,
+ 		wl_output_add_listener(output->output, &output_listener, output);
+ 		if (!state->output)
+ 			state->output = output;
++		attach_xdg_output(state, output);
+ 	}
+ }
+ 
+@@ -235,6 +294,112 @@ static const struct wl_registry_listener registry_listener = {
+ 	.global_remove = registry_global_remove,
+ };
+ 
++static void output_bounds(const struct wayshowkey_output *output, int *x,
++						  int *y, int *width, int *height) {
++	if (output->logical_width > 0 && output->logical_height > 0) {
++		*x = output->logical_x;
++		*y = output->logical_y;
++		*width = output->logical_width;
++		*height = output->logical_height;
++		return;
++	}
++	int mode_width = output->width > 0 ? output->width : 1920;
++	int mode_height = output->height > 0 ? output->height : 1080;
++	bool rotated = output->transform == WL_OUTPUT_TRANSFORM_90 ||
++				   output->transform == WL_OUTPUT_TRANSFORM_270 ||
++				   output->transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 ||
++				   output->transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
++	if (rotated) {
++		int swap = mode_width;
++		mode_width = mode_height;
++		mode_height = swap;
++	}
++	int scale = output->scale > 0 ? output->scale : 1;
++	*x = output->x;
++	*y = output->y;
++	*width = mode_width / scale;
++	*height = mode_height / scale;
++}
++
++static struct wayshowkey_output *
++find_region_output(struct wayshowkey_state *state) {
++	const int region_x = state->config.region_x;
++	const int region_y = state->config.region_y;
++	const int region_width = state->config.region_width;
++	const int region_height = state->config.region_height;
++	int points[2][2] = {
++		{region_x + region_width - 1, region_y + region_height - 1},
++		{region_x + region_width / 2, region_y + region_height / 2},
++	};
++
++	for (size_t i = 0; i < sizeof(points) / sizeof(points[0]); i++) {
++		int px = points[i][0];
++		int py = points[i][1];
++		for (struct wayshowkey_output *output = state->outputs; output;
++			 output = output->next) {
++			int output_x, output_y, width, height;
++			output_bounds(output, &output_x, &output_y, &width, &height);
++			if (px >= output_x && px < output_x + width &&
++				py >= output_y && py < output_y + height)
++				return output;
++		}
++	}
++
++	struct wayshowkey_output *best = NULL;
++	long best_area = 0;
++	for (struct wayshowkey_output *output = state->outputs; output;
++		 output = output->next) {
++		int output_x, output_y, width, height;
++		output_bounds(output, &output_x, &output_y, &width, &height);
++		int left = region_x > output_x ? region_x : output_x;
++		int top = region_y > output_y ? region_y : output_y;
++		int right = region_x + region_width < output_x + width
++						? region_x + region_width
++						: output_x + width;
++		int bottom = region_y + region_height < output_y + height
++						 ? region_y + region_height
++						 : output_y + height;
++		if (right > left && bottom > top) {
++			long area = (long)(right - left) * (bottom - top);
++			if (area > best_area) {
++				best_area = area;
++				best = output;
++			}
++		}
++	}
++	return best;
++}
++
++static void configure_region(struct wayshowkey_state *state) {
++	state->region_output = NULL;
++	state->region_right_offset = 0;
++	state->region_bottom_offset = 0;
++	if (!state->config.has_region)
++		return;
++
++	struct wayshowkey_output *output = find_region_output(state);
++	if (!output)
++		output = state->output;
++	if (!output)
++		return;
++
++	int output_x, output_y, width, height;
++	output_bounds(output, &output_x, &output_y, &width, &height);
++	int region_right =
++		state->config.region_x + state->config.region_width;
++	int region_bottom =
++		state->config.region_y + state->config.region_height;
++	int right_offset = output_x + width - region_right;
++	int bottom_offset = output_y + height - region_bottom;
++	if (right_offset < 0)
++		right_offset = 0;
++	if (bottom_offset < 0)
++		bottom_offset = 0;
++	state->region_output = output;
++	state->region_right_offset = right_offset;
++	state->region_bottom_offset = bottom_offset;
++}
++
+ int wayshowkey_display_init(struct wayshowkey_state *state) {
+ 	state->display = wl_display_connect(NULL);
+ 	if (!state->display)
+@@ -258,6 +423,7 @@ int wayshowkey_display_init(struct wayshowkey_state *state) {
+ 	state->screen_height = state->output && state->output->height > 0
+ 							   ? state->output->height
+ 							   : 1080;
++	configure_region(state);
+ 	return state->running ? 0 : -1;
+ }
+ 
+@@ -271,9 +437,11 @@ create_layer_surface(struct wayshowkey_state *state, const char *name,
+ 		return NULL;
+ 	wl_surface_add_listener(surface, &surface_listener, state);
+ 
++	struct wl_output *target_output =
++		state->region_output ? state->region_output->output : NULL;
+ 	*layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+-		state->layer_shell, surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+-		name);
++		state->layer_shell, surface, target_output,
++		ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, name);
+ 	if (!*layer_surface) {
+ 		wl_surface_destroy(surface);
+ 		return NULL;
+@@ -286,9 +454,16 @@ create_layer_surface(struct wayshowkey_state *state, const char *name,
+ 	zwlr_layer_surface_v1_add_listener(*layer_surface, listener, state);
+ 	zwlr_layer_surface_v1_set_anchor(*layer_surface,
+ 									 to_layer_anchor(state->config.anchor));
+-	zwlr_layer_surface_v1_set_margin(*layer_surface, state->config.margin,
+-									 state->config.margin, state->config.margin,
+-									 state->config.margin);
++	int top_margin = state->config.margin;
++	int right_margin = state->config.margin;
++	int bottom_margin = state->config.margin;
++	int left_margin = state->config.margin;
++	if (state->config.has_region) {
++		right_margin += state->region_right_offset;
++		bottom_margin += state->region_bottom_offset;
++	}
++	zwlr_layer_surface_v1_set_margin(*layer_surface, top_margin, right_margin,
++									 bottom_margin, left_margin);
+ 	zwlr_layer_surface_v1_set_exclusive_zone(*layer_surface, -1);
+ 	zwlr_layer_surface_v1_set_size(*layer_surface, 1, 1);
+ 	wl_surface_commit(surface);
+@@ -334,6 +509,8 @@ void wayshowkey_display_destroy(struct wayshowkey_state *state) {
+ 	struct wayshowkey_output *output = state->outputs;
+ 	while (output) {
+ 		struct wayshowkey_output *next = output->next;
++		if (output->xdg_output)
++			zxdg_output_v1_destroy(output->xdg_output);
+ 		wl_output_destroy(output->output);
+ 		free(output);
+ 		output = next;
+@@ -341,6 +518,9 @@ void wayshowkey_display_destroy(struct wayshowkey_state *state) {
+ 	state->output = NULL;
+ 	state->outputs = NULL;
+ 
++	if (state->xdg_output_manager)
++		zxdg_output_manager_v1_destroy(state->xdg_output_manager);
++	state->xdg_output_manager = NULL;
+ 	if (state->layer_shell)
+ 		zwlr_layer_shell_v1_destroy(state->layer_shell);
+ 	if (state->shm)
+diff --git a/src/display/display.h b/src/display/display.h
+index b4f1df6..9226ec2 100644
+--- a/src/display/display.h
++++ b/src/display/display.h
+@@ -2,6 +2,8 @@
+ #define WAYSHOWKEY_DISPLAY_H
+ 
+ #include "wlr-layer-shell-unstable-v1-client-protocol.h"
++#include "xdg-output-unstable-v1-client-protocol.h"
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <wayland-client.h>
+ 
+@@ -10,6 +12,14 @@ struct wayshowkey_output {
+ 	int scale;
+ 	int width;
+ 	int height;
++	int x;
++	int y;
++	int transform;
++	struct zxdg_output_v1 *xdg_output;
++	int logical_x;
++	int logical_y;
++	int logical_width;
++	int logical_height;
+ 	enum wl_output_subpixel subpixel;
+ 	struct wayshowkey_output *next;
+ };
+diff --git a/src/render/render.c b/src/render/render.c
+index a268b4b..70e1a46 100644
+--- a/src/render/render.c
++++ b/src/render/render.c
+@@ -131,8 +131,7 @@ void wayshowkey_render_keys_frame(struct wayshowkey_state *state) {
+ 					? wayshowkey_mouse_width_for_height(mouse_height, scale)
+ 					: 0;
+ 			content_width =
+-				(state->config.max_width > 0 ? state->config.max_width : 800) *
+-				scale;
++				wayshowkey_config_effective_max_width(&state->config) * scale;
+ 			content_height = overlay_height;
+ 			if (state->config.show_mouse) {
+ 				state->mouse_width = mouse_width;
+@@ -176,6 +175,37 @@ void wayshowkey_render_mouse_geometry(struct wayshowkey_state *state) {
+ 		return;
+ 	}
+ 
++	if (state->config.has_region) {
++		int top_margin = (state->config.anchor & WAYSHOWKEY_ANCHOR_TOP)
++							 ? state->config.margin
++							 : 0;
++		int bottom_margin =
++			(state->config.anchor & WAYSHOWKEY_ANCHOR_BOTTOM)
++				? state->config.margin
++				: 0;
++		int vertical_extra =
++			((int)state->keys_height - (int)state->mouse_height) / 2;
++		if (vertical_extra > 0) {
++			top_margin += vertical_extra;
++			bottom_margin += vertical_extra;
++		}
++		bottom_margin += state->region_bottom_offset;
++		int right_margin = state->config.margin +
++						   state->region_right_offset;
++		uint32_t mouse_anchor =
++			top_bottom_layer_anchor(state->config.anchor) |
++			ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
++		zwlr_layer_surface_v1_set_anchor(state->mouse_layer_surface,
++										 mouse_anchor);
++		zwlr_layer_surface_v1_set_margin(state->mouse_layer_surface,
++										 top_margin, right_margin,
++										 bottom_margin, 0);
++		zwlr_layer_surface_v1_set_size(state->mouse_layer_surface,
++									   state->mouse_width,
++									   state->mouse_height);
++		return;
++	}
++
+ 	int left_margin;
+ 	if (state->config.anchor & WAYSHOWKEY_ANCHOR_LEFT) {
+ 		left_margin = state->config.margin + (int)state->keys_width -
+diff --git a/src/render/text.c b/src/render/text.c
+index 9b0f4cf..42a6939 100644
+--- a/src/render/text.c
++++ b/src/render/text.c
+@@ -203,7 +203,7 @@ void wayshowkey_text_draw_keys(cairo_t *cairo, struct wayshowkey_state *state,
+ 			? wayshowkey_mouse_width_for_height(icon_height, scale)
+ 			: 0;
+ 	int fixed_width =
+-		(state->config.max_width > 0 ? state->config.max_width : 800) * scale;
++		wayshowkey_config_effective_max_width(&state->config) * scale;
+ 	int text_width = fixed_width - indicator_width - padding - mouse_gap;
+ 	if (text_width < 1)
+ 		text_width = 1;

@@ -1,1 +1,2 @@
 gui-apps/wayshowkey:geometry - Enable region geometry support (-g x,y WxH)
+gui-apps/wayshowkey:config - Enable configuration file support (-c and XDG config)

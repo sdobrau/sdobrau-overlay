@@ -1,0 +1,41 @@
+# wayshowkey configuration file example
+#
+# Copy this file to:
+#   ${XDG_CONFIG_HOME:-$HOME/.config}/wayshowkey.config
+# or pass another path with:
+#   wayshowkey -c /path/to/wayshowkey.config
+#
+# Command-line options override values from the configuration file.
+# All options from the wayshowkey README are supported below.
+
+# Accent color in #RRGGBB or #RRGGBBAA format (command line: -s)
+accent = #B5B520FF
+
+# Pango font description (command line: -F)
+font = Sans Bold 30
+
+# Delay in milliseconds before old key presses are cleared (command line: -t)
+timeout = 500
+
+# Anchor edges: top, bottom, left, right; provide one or two edges.
+# (command line: -a, which may be repeated)
+anchor = bottom right
+
+# Distance from the selected screen edges in pixels (command line: -m)
+margin = 32
+
+# Output name (command line: -o). Output selection is currently unimplemented.
+#output = DP-1
+
+# Fixed overlay width in pixels (command line: -l)
+max_pixel_width = 600
+
+# Show the mouse visualization: true or false (command line: -M)
+show_mouse = true
+
+# Mouse visualization height in pixels (command line: -H)
+mouse_height = 96
+
+# Region geometry as "x,y WxH" (command line: -g).
+# Only available when built with USE=geometry.
+#geometry = 0,0 1920x1080

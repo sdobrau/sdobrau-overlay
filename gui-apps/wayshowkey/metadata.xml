@@ -10,6 +10,7 @@
 		compositors that support the wlr_layer_shell_v1 protocol.
 	</longdescription>
 	<use>
+		<flag name="config">Enable configuration file support (-c and XDG config)</flag>
 		<flag name="geometry">Enable region geometry support (-g x,y WxH)</flag>
 	</use>
 	<upstream>

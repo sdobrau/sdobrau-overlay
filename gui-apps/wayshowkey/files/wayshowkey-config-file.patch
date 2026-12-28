@@ -1,0 +1,309 @@
+diff --git a/src/config.c b/src/config.c
+index 8e2fc52..bff3cdf 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -1,8 +1,12 @@
+ #include "config.h"
++#include <ctype.h>
++#include <errno.h>
+ #include <getopt.h>
++#include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ 
+ static uint32_t parse_color(const char *color) {
+ 	if (color[0] == '#')
+@@ -32,9 +36,9 @@ static uint32_t derive_foreground_color(uint32_t accent) {
+ 
+ static void print_usage(FILE *stream) {
+ 	fprintf(stream,
+-			"usage: wayshowkey [-s #RRGGBB[AA]] [-F font] [-t timeout]\n"
+-			"\t[-a top|left|right|bottom] [-m margin] [-M] "
+-			"[-H mouse_height] [-o output] [-l max_pixel_width]\n");
++			"usage: wayshowkey [-c config] [-s #RRGGBB[AA]] [-F font]\n"
++			"\t[-t timeout] [-a top|left|right|bottom] [-m margin] [-M]\n"
++			"\t[-H mouse_height] [-o output] [-l max_pixel_width]\n");
+ }
+ 
+ void wayshowkey_config_init(struct wayshowkey_config *config) {
+@@ -52,15 +56,266 @@ void wayshowkey_config_init(struct wayshowkey_config *config) {
+ 	};
+ }
+ 
++static char *trim(char *text) {
++	while (*text && isspace((unsigned char)*text))
++		text++;
++	char *end = text + strlen(text);
++	while (end > text && isspace((unsigned char)end[-1]))
++		*--end = '\0';
++	return text;
++}
++
++static char *unquote(char *value) {
++	size_t len = strlen(value);
++	if (len >= 2 &&
++		((value[0] == '"' && value[len - 1] == '"') ||
++		 (value[0] == '\'' && value[len - 1] == '\''))) {
++		value[len - 1] = '\0';
++		return value + 1;
++	}
++	return value;
++}
++
++static bool parse_integer(const char *value, int *result) {
++	char *end = NULL;
++	errno = 0;
++	long parsed = strtol(value, &end, 10);
++	if (errno != 0 || end == value || *end != '\0' || parsed < INT_MIN ||
++		parsed > INT_MAX)
++		return false;
++	*result = (int)parsed;
++	return true;
++}
++
++static bool parse_boolean(const char *value, bool *result) {
++	if (strcasecmp(value, "true") == 0 || strcasecmp(value, "yes") == 0 ||
++		strcasecmp(value, "on") == 0 || strcmp(value, "1") == 0) {
++		*result = true;
++		return true;
++	}
++	if (strcasecmp(value, "false") == 0 || strcasecmp(value, "no") == 0 ||
++		strcasecmp(value, "off") == 0 || strcmp(value, "0") == 0) {
++		*result = false;
++		return true;
++	}
++	return false;
++}
++
++static bool apply_anchor(struct wayshowkey_config *config, const char *value,
++						 bool reset) {
++	if (reset)
++		config->anchor = 0;
++	char *copy = strdup(value);
++	if (!copy)
++		return false;
++	bool found = false;
++	char *save = NULL;
++	for (char *token = strtok_r(copy, " \t,", &save); token;
++		 token = strtok_r(NULL, " \t,", &save)) {
++		found = true;
++		if (strcmp(token, "top") == 0)
++			config->anchor |= WAYSHOWKEY_ANCHOR_TOP;
++		else if (strcmp(token, "left") == 0)
++			config->anchor |= WAYSHOWKEY_ANCHOR_LEFT;
++		else if (strcmp(token, "right") == 0)
++			config->anchor |= WAYSHOWKEY_ANCHOR_RIGHT;
++		else if (strcmp(token, "bottom") == 0)
++			config->anchor |= WAYSHOWKEY_ANCHOR_BOTTOM;
++		else {
++			fprintf(stderr, "Invalid anchor direction: %s\n", token);
++			free(copy);
++			return false;
++		}
++	}
++	free(copy);
++	if (!found) {
++		fprintf(stderr, "Anchor must name at least one edge\n");
++		return false;
++	}
++	return true;
++}
++
++static bool config_set_option(struct wayshowkey_config *config, const char *key,
++							  const char *value, bool *anchor_seen,
++							  const char *path, unsigned int line_no) {
++	bool ok = true;
++	if (strcmp(key, "accent") == 0) {
++		config->accent = parse_color(value);
++	} else if (strcmp(key, "font") == 0) {
++		char *copy = strdup(value);
++		if (!copy) {
++			fprintf(stderr, "%s:%u: out of memory\n", path, line_no);
++			return false;
++		}
++		config->font = copy;
++	} else if (strcmp(key, "timeout") == 0) {
++		ok = parse_integer(value, &config->timeout_ms);
++	} else if (strcmp(key, "anchor") == 0) {
++		ok = apply_anchor(config, value, !*anchor_seen);
++		if (ok)
++			*anchor_seen = true;
++	} else if (strcmp(key, "margin") == 0) {
++		ok = parse_integer(value, &config->margin);
++	} else if (strcmp(key, "output") == 0) {
++		fprintf(stderr, "%s:%u: warning: output selection is unimplemented; "
++						"ignoring\n",
++				path, line_no);
++	} else if (strcmp(key, "max_pixel_width") == 0) {
++		ok = parse_integer(value, &config->max_width);
++	} else if (strcmp(key, "show_mouse") == 0) {
++		ok = parse_boolean(value, &config->show_mouse);
++	} else if (strcmp(key, "mouse_height") == 0) {
++		ok = parse_integer(value, &config->mouse_height);
++		if (ok && config->mouse_height < 1)
++			config->mouse_height = 96;
++	} else {
++		fprintf(stderr, "%s:%u: unknown option '%s'\n", path, line_no, key);
++		return false;
++	}
++	if (!ok)
++		fprintf(stderr, "%s:%u: invalid value for '%s': %s\n", path, line_no,
++				key, value);
++	return ok;
++}
++
++static enum wayshowkey_config_result
++load_config_file(struct wayshowkey_config *config, const char *path,
++				 bool required) {
++	FILE *file = fopen(path, "r");
++	if (!file) {
++		if (errno == ENOENT && !required)
++			return WAYSHOWKEY_CONFIG_OK;
++		fprintf(stderr, "Unable to read config file '%s': %s\n", path,
++				strerror(errno));
++		return WAYSHOWKEY_CONFIG_EXIT_FAILURE;
++	}
++
++	enum wayshowkey_config_result result = WAYSHOWKEY_CONFIG_OK;
++	char *line = NULL;
++	size_t capacity = 0;
++	unsigned int line_no = 0;
++	bool anchor_seen = false;
++	ssize_t length;
++	while ((length = getline(&line, &capacity, file)) != -1) {
++		(void)length;
++		line_no++;
++		char *text = trim(line);
++		if (*text == '\0' || *text == '#')
++			continue;
++
++		char *key;
++		char *value;
++		char *separator = strchr(text, '=');
++		if (separator) {
++			*separator = '\0';
++			key = trim(text);
++			value = trim(separator + 1);
++		} else {
++			char *end = text;
++			while (*end && !isspace((unsigned char)*end))
++				end++;
++			if (*end) {
++				*end = '\0';
++				key = trim(text);
++				value = trim(end + 1);
++			} else {
++				key = text;
++				value = "";
++			}
++		}
++
++		if (*key == '\0' || *value == '\0') {
++			fprintf(stderr, "%s:%u: expected 'option = value'\n", path,
++					line_no);
++			result = WAYSHOWKEY_CONFIG_EXIT_FAILURE;
++			break;
++		}
++		value = unquote(value);
++		if (*value == '\0') {
++			fprintf(stderr, "%s:%u: empty value for '%s'\n", path, line_no,
++					key);
++			result = WAYSHOWKEY_CONFIG_EXIT_FAILURE;
++			break;
++		}
++		if (!config_set_option(config, key, value, &anchor_seen, path,
++							   line_no)) {
++			result = WAYSHOWKEY_CONFIG_EXIT_FAILURE;
++			break;
++		}
++	}
++
++	free(line);
++	fclose(file);
++	return result;
++}
++
++static char *default_config_path(void) {
++	const char *xdg = getenv("XDG_CONFIG_HOME");
++	char *path = NULL;
++	if (xdg && *xdg) {
++		const char *suffix = "/wayshowkey.config";
++		size_t length = strlen(xdg) + strlen(suffix) + 1;
++		path = malloc(length);
++		if (path)
++			snprintf(path, length, "%s%s", xdg, suffix);
++		return path;
++	}
++	const char *home = getenv("HOME");
++	if (!home || !*home)
++		return NULL;
++	const char *suffix = "/.config/wayshowkey.config";
++	size_t length = strlen(home) + strlen(suffix) + 1;
++	path = malloc(length);
++	if (path)
++		snprintf(path, length, "%s%s", home, suffix);
++	return path;
++}
++
++static const char *find_config_argument(int argc, char *argv[]) {
++	const char *path = NULL;
++	for (int i = 1; i < argc; i++) {
++		if (strcmp(argv[i], "--") == 0)
++			break;
++		if (strcmp(argv[i], "-c") == 0) {
++			if (i + 1 < argc)
++				path = argv[++i];
++		} else if (strncmp(argv[i], "-c", 2) == 0 && argv[i][2] != '\0') {
++			path = argv[i] + 2;
++		}
++	}
++	return path;
++}
++
+ enum wayshowkey_config_result
+ wayshowkey_config_parse(struct wayshowkey_config *config, int argc,
+ 						char *argv[]) {
++	const char *config_argument = find_config_argument(argc, argv);
++	char *default_path = NULL;
++	const char *config_path = config_argument;
++	if (!config_path) {
++		default_path = default_config_path();
++		config_path = default_path;
++	}
++	if (config_path) {
++		enum wayshowkey_config_result result =
++			load_config_file(config, config_path, config_argument != NULL);
++		free(default_path);
++		if (result != WAYSHOWKEY_CONFIG_OK)
++			return result;
++	} else {
++		free(default_path);
++	}
++
+ 	int option;
+-	while ((option = getopt(argc, argv, "hs:F:t:a:m:o:l:MH:")) != -1) {
++	bool cli_anchor_seen = false;
++	while ((option = getopt(argc, argv, "hc:s:F:t:a:m:o:l:MH:")) != -1) {
+ 		switch (option) {
+ 		case 'h':
+ 			print_usage(stdout);
+ 			return WAYSHOWKEY_CONFIG_EXIT_SUCCESS;
++		case 'c':
++			/* Already loaded before command-line options were applied. */
++			break;
+ 		case 'l':
+ 			config->max_width = atoi(optarg);
+ 			break;
+@@ -74,6 +329,10 @@ wayshowkey_config_parse(struct wayshowkey_config *config, int argc,
+ 			config->timeout_ms = atoi(optarg);
+ 			break;
+ 		case 'a':
++			if (!cli_anchor_seen) {
++				config->anchor = 0;
++				cli_anchor_seen = true;
++			}
+ 			if (strcmp(optarg, "top") == 0)
+ 				config->anchor |= WAYSHOWKEY_ANCHOR_TOP;
+ 			else if (strcmp(optarg, "left") == 0)
