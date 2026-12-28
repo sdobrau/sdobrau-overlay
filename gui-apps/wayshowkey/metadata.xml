@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>serban.dobrau@gmail.com</email>
+		<name>Serban Dobrau</name>
+	</maintainer>
+	<longdescription lang="en">
+		Displays key presses and mouse actions on screen in Wayland
+		compositors that support the wlr_layer_shell_v1 protocol.
+	</longdescription>
+	<upstream>
+		<remote-id type="github">DreamMaoMao/wayshowkey</remote-id>
+		<bugs-to>https://github.com/DreamMaoMao/wayshowkey/issues</bugs-to>
+	</upstream>
+</pkgmetadata>
