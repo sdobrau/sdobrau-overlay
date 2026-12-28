@@ -1,0 +1,412 @@
+--- a/match.c
++++ b/match.c
+@@ -325,7 +325,7 @@
+     size_t c = 0;
+     size_t best = m[pat_len][0].distance;
+ 
+-    for (ssize_t j = src_len; j >= 0; j--) {
++    for (size_t j = 1; j <= src_len; j++) {
+         if (m[pat_len][j].distance < best) {
+             best = m[pat_len][j].distance;
+             c = j;
+@@ -1146,11 +1146,26 @@
+             const char32_t *m = NULL;
+             size_t match_len = 0;
+             enum matched_type match_type = MATCHED_NONE;
++            const char32_t *haystack = app->dmenu_match_nth;
++            size_t haystack_len = app->dmenu_match_nth_len;
++
++            /*
++             * The first token is normally an anchored dmenu prefix such as
++             * "ch:". Don't let subsequent tokens match characters inside
++             * that prefix; search the label/meta text after it instead.
++             */
++            if (t > 0 && is_prefix_token(tokens[0], tok_lengths[0])) {
++                size_t skip = min(tok_lengths[0], haystack_len);
++                while (skip < haystack_len && haystack[skip] == U' ')
++                    skip++;
++                haystack += skip;
++                haystack_len -= skip;
++            }
++            const size_t haystack_offset = haystack - app->dmenu_match_nth;
+ 
+             switch (matches->mode) {
+             case MATCH_MODE_EXACT:
+-                m = match_exact(
+-                    app->dmenu_match_nth, app->dmenu_match_nth_len, tok, tok_len);
++                m = match_exact(haystack, haystack_len, tok, tok_len);
+ 
+                 if (m != NULL) {
+                     match_type = MATCHED_EXACT;
+@@ -1158,21 +1173,26 @@
+                 }
+                 break;
+ 
+-            case MATCH_MODE_FZF:
+-                match_fzf(app->dmenu_match_nth, app->dmenu_match_nth_len,
+-                          tok, tok_len, NULL, NULL, &match_type);
++            case MATCH_MODE_FZF: {
++                const size_t pos_count_before = pos_count;
++                match_fzf(haystack, haystack_len,
++                          tok, tok_len, &pos, &pos_count, &match_type);
++                if (match_type != MATCHED_NONE) {
++                    for (size_t i = pos_count_before; i < pos_count; i++)
++                        pos[i].start += haystack_offset;
++                }
+                 break;
++            }
+ 
+             case MATCH_MODE_FUZZY:
+-                m = match_exact(
+-                    app->dmenu_match_nth, app->dmenu_match_nth_len, tok, tok_len);
++                m = match_exact(haystack, haystack_len, tok, tok_len);
+ 
+                 if (m != NULL) {
+                     match_type = MATCHED_EXACT;
+                     match_len = tok_len;
+                 } else {
+                     m = match_levenshtein(
+-                        matches, app->dmenu_match_nth, app->dmenu_match_nth_len,
++                        matches, haystack, haystack_len,
+                         tok, tok_len, &match_len);
+                     if (m != NULL)
+                         match_type = MATCHED_FUZZY;
+@@ -1180,6 +1200,22 @@
+                 break;
+             }
+ 
++            if (match_len > 0) {
++                assert(matches->mode != MATCH_MODE_FZF);
++
++                if (pos_count > 0 &&
++                    m == &app->dmenu_match_nth[pos[pos_count - 1].start +
++                                               pos[pos_count - 1].len]) {
++                    /* Extend last match position */
++                    pos[pos_count - 1].len += match_len;
++                } else {
++                    pos_count += 1;
++                    pos = xreallocarray(pos, pos_count, sizeof(pos[0]));
++
++                    pos[pos_count - 1].start = m - app->dmenu_match_nth;
++                    pos[pos_count - 1].len = match_len;
++                }
++            }
+             if (t == 0)
+                 match_type_nth = match_type;
+             else if (match_type == MATCHED_NONE)
+@@ -1659,6 +1695,170 @@
+ 
+ 
+ static void
++tokenize_query(const char32_t *query_text,
++               char32_t ***tokens_out, size_t **tok_lengths_out,
++               size_t *tok_count_out)
++{
++    char32_t *copy = xc32dup(query_text);
++    for (char32_t *p = copy; *p != U'\0'; p++)
++        *p = toc32lower(*p);
++
++    char32_t **tokens = xmalloc(sizeof(tokens[0]));
++    size_t *tok_lengths = xmalloc(sizeof(tok_lengths[0]));
++    size_t tok_count = 0;
++
++    for (char32_t *p = copy; *p != U'\0';) {
++        while (*p == U' ')
++            p++;
++        if (*p == U'\0')
++            break;
++
++        char32_t *start = p;
++        while (*p != U'\0' && *p != U' ')
++            p++;
++        const size_t len = p - start;
++
++        /* Split "sw:foo" into the anchored token "sw:" and "foo" */
++        size_t prefix_len = 0;
++        if (len > 2) {
++            for (size_t i = 0; i < len; i++) {
++                if (start[i] == U':') {
++                    bool valid = i > 0 && i <= 3 && i + 1 < len;
++                    for (size_t j = 0; valid && j < i; j++)
++                        valid = start[j] >= U'a' && start[j] <= U'z';
++                    if (valid)
++                        prefix_len = i + 1;
++                    break;
++                }
++            }
++        }
++
++        const size_t slice_count = prefix_len > 0 ? 2 : 1;
++        for (size_t s = 0; s < slice_count; s++) {
++            const char32_t *slice = start;
++            size_t slice_len = len;
++            if (slice_count == 2) {
++                if (s == 0) {
++                    slice = start;
++                    slice_len = prefix_len;
++                } else {
++                    slice = start + prefix_len;
++                    slice_len = len - prefix_len;
++                }
++            }
++
++            char32_t *tok = xcalloc(slice_len + 1, sizeof(tok[0]));
++            memcpy(tok, slice, slice_len * sizeof(tok[0]));
++
++            tokens = xreallocarray(tokens, tok_count + 1, sizeof(tokens[0]));
++            tok_lengths = xreallocarray(
++                tok_lengths, tok_count + 1, sizeof(tok_lengths[0]));
++            tokens[tok_count] = tok;
++            tok_lengths[tok_count] = slice_len;
++            tok_count++;
++        }
++    }
++
++    free(copy);
++    *tokens_out = tokens;
++    *tok_lengths_out = tok_lengths;
++    *tok_count_out = tok_count;
++}
++
++static void
++free_tokens(char32_t **tokens, size_t *tok_lengths, size_t tok_count)
++{
++    for (size_t i = 0; i < tok_count; i++)
++        free(tokens[i]);
++    free(tok_lengths);
++    free(tokens);
++}
++
++static void
++match_live_row_highlight(struct matches *matches, struct application *app,
++                         size_t tok_count, char32_t *const *tokens,
++                         const size_t *tok_lengths,
++                         struct match_substring **pos, size_t *pos_count)
++{
++    for (size_t t = 0; t < tok_count; t++) {
++        const char32_t *tok = tokens[t];
++        const size_t tok_len = tok_lengths[t];
++        const char32_t *haystack = app->title_lowercase;
++        size_t haystack_len = app->title_len;
++
++        if (t > 0 && is_prefix_token(tokens[0], tok_lengths[0])) {
++            size_t skip = min(tok_lengths[0], haystack_len);
++            while (skip < haystack_len && haystack[skip] == U' ')
++                skip++;
++            haystack += skip;
++            haystack_len -= skip;
++        }
++        const size_t haystack_offset = haystack - app->title_lowercase;
++
++        const char32_t *m = NULL;
++        size_t match_len = 0;
++        enum matched_type match_type = MATCHED_NONE;
++
++        switch (matches->mode) {
++        case MATCH_MODE_EXACT:
++            m = match_exact(haystack, haystack_len, tok, tok_len);
++            if (m != NULL) {
++                match_type = MATCHED_EXACT;
++                match_len = tok_len;
++            }
++            break;
++
++        case MATCH_MODE_FZF: {
++            const size_t pos_before = *pos_count;
++            match_fzf(haystack, haystack_len,
++                      tok, tok_len, pos, pos_count, &match_type);
++            if (match_type != MATCHED_NONE) {
++                for (size_t i = pos_before; i < *pos_count; i++)
++                    (*pos)[i].start += haystack_offset;
++            }
++            break;
++        }
++
++        case MATCH_MODE_FUZZY:
++            m = match_exact(haystack, haystack_len, tok, tok_len);
++            if (m != NULL) {
++                match_type = MATCHED_EXACT;
++                match_len = tok_len;
++            } else {
++                m = match_levenshtein(
++                    matches, haystack, haystack_len,
++                    tok, tok_len, &match_len);
++                if (m != NULL)
++                    match_type = MATCHED_FUZZY;
++            }
++            break;
++        }
++
++        if (match_type == MATCHED_NONE) {
++            free(*pos);
++            *pos = NULL;
++            *pos_count = 0;
++            return;
++        }
++
++        if (match_len > 0) {
++            assert(matches->mode != MATCH_MODE_FZF);
++
++            if (*pos_count > 0 &&
++                m == &app->title_lowercase[(*pos)[*pos_count - 1].start +
++                                           (*pos)[*pos_count - 1].len]) {
++                (*pos)[*pos_count - 1].len += match_len;
++            } else {
++                *pos_count += 1;
++                *pos = xreallocarray(*pos, *pos_count, sizeof((*pos)[0]));
++                (*pos)[*pos_count - 1].start = m - app->title_lowercase;
++                (*pos)[*pos_count - 1].len = match_len;
++            }
++        }
++    }
++}
++
++static void
+ matches_update_internal(struct matches *matches, bool incremental)
+ {
+     if (matches->applications == NULL)
+@@ -1667,22 +1867,40 @@
+     matches_lock(matches);
+ 
+     const char32_t *ptext = prompt_text(matches->prompt);
++    /* A leading ':' requests free-form search across all providers. */
++    const char32_t *query_text = ptext[0] == U':' ? ptext + 1 : ptext;
+ 
+     if (matches->live_provider_active) {
++        char32_t **tokens = NULL;
++        size_t *tok_lengths = NULL;
++        size_t tok_count = 0;
++        tokenize_query(
++            query_text, &tokens, &tok_lengths, &tok_count);
++
+         matches->match_count = 0;
+         for (size_t i = 0; i < matches->applications->count; i++) {
+             struct application *app = matches->applications->v[i];
+             if (!app->visible || !app->live_provider)
+                 continue;
+ 
+-            free(matches->matches[matches->match_count].pos);
+-            matches->matches[matches->match_count++] = (struct match){
++            struct match_substring *pos = NULL;
++            size_t pos_count = 0;
++            if (tok_count > 0 && app->title_lowercase != NULL) {
++                match_live_row_highlight(
++                    matches, app, tok_count, tokens, tok_lengths,
++                    &pos, &pos_count);
++            }
++
++            const size_t match_idx = matches->match_count;
++            free(matches->matches[match_idx].pos);
++            matches->matches[match_idx] = (struct match){
+                 .matched_type = MATCHED_NONE,
+                 .application = app,
+-                .pos = NULL,
+-                .pos_count = 0,
++                .pos = pos,
++                .pos_count = pos_count,
+                 .word_boundary = false,
+             };
++            matches->match_count++;
+         }
+ 
+         if (matches->selected >= matches->match_count && matches->selected > 0)
+@@ -1692,6 +1910,7 @@
+             ? ((matches->match_count + (matches->max_matches_per_page - 1)) /
+                matches->max_matches_per_page)
+             : 1;
++        free_tokens(tokens, tok_lengths, tok_count);
+         goto unlock_and_return;
+     }
+ 
+@@ -1704,9 +1923,6 @@
+             min_query_length = value;
+     }
+ 
+-    /* A leading ':' requests free-form search across all providers. */
+-    const char32_t *query_text = ptext[0] == U':' ? ptext + 1 : ptext;
+-
+     /* Hide all candidates until the configured minimum prompt length. */
+     if (c32len(query_text) < min_query_length) {
+         matches->match_count = 0;
+@@ -1774,65 +1990,10 @@
+ 
+     LOG_DBG("match update begin");
+ 
+-    char32_t *copy = xc32dup(query_text);
+-    for (char32_t *p = copy; *p != U'\0'; p++)
+-        *p = toc32lower(*p);
+-
+-    char32_t **tokens = xmalloc(sizeof(tokens[0]));
+-    size_t *tok_lengths = xmalloc(sizeof(tok_lengths[0]));
++    char32_t **tokens = NULL;
++    size_t *tok_lengths = NULL;
+     size_t tok_count = 0;
+-
+-    for (char32_t *p = copy; *p != U'\0';) {
+-        while (*p == U' ')
+-            p++;
+-        if (*p == U'\0')
+-            break;
+-
+-        char32_t *start = p;
+-        while (*p != U'\0' && *p != U' ')
+-            p++;
+-        const size_t len = p - start;
+-
+-        /* Split "sw:foo" into the anchored token "sw:" and "foo" */
+-        size_t prefix_len = 0;
+-        if (len > 2) {
+-            for (size_t i = 0; i < len; i++) {
+-                if (start[i] == U':') {
+-                    bool valid = i > 0 && i <= 3 && i + 1 < len;
+-                    for (size_t j = 0; valid && j < i; j++)
+-                        valid = start[j] >= U'a' && start[j] <= U'z';
+-                    if (valid)
+-                        prefix_len = i + 1;
+-                    break;
+-                }
+-            }
+-        }
+-
+-        const size_t slice_count = prefix_len > 0 ? 2 : 1;
+-        for (size_t s = 0; s < slice_count; s++) {
+-            const char32_t *slice = start;
+-            size_t slice_len = len;
+-            if (slice_count == 2) {
+-                if (s == 0) {
+-                    slice = start;
+-                    slice_len = prefix_len;
+-                } else {
+-                    slice = start + prefix_len;
+-                    slice_len = len - prefix_len;
+-                }
+-            }
+-
+-            char32_t *tok = xcalloc(slice_len + 1, sizeof(tok[0]));
+-            memcpy(tok, slice, slice_len * sizeof(tok[0]));
+-
+-            tokens = xreallocarray(tokens, tok_count + 1, sizeof(tokens[0]));
+-            tok_lengths = xreallocarray(
+-                tok_lengths, tok_count + 1, sizeof(tok_lengths[0]));
+-            tokens[tok_count] = tok;
+-            tok_lengths[tok_count] = slice_len;
+-            tok_count++;
+-        }
+-    }
++    tokenize_query(query_text, &tokens, &tok_lengths, &tok_count);
+ 
+     const size_t search_count =
+         incremental ? matches->match_count : matches->matches_size;
+@@ -1927,11 +2088,7 @@
+     if (matches->selected >= matches->match_count && matches->selected > 0)
+         matches->selected = matches->match_count - 1;
+ 
+-    for (size_t i = 0; i < tok_count; i++)
+-        free(tokens[i]);
+-    free(tok_lengths);
+-    free(tokens);
+-    free(copy);
++    free_tokens(tokens, tok_lengths, tok_count);
+ 
+ unlock_and_return:
+     matches_unlock(matches);

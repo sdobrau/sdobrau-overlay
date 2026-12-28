@@ -46,6 +46,7 @@ PATCHES=(
 	"${FILESDIR}"/live-prompt-badge.patch
 	"${FILESDIR}"/arrange-multiselect.patch
 	"${FILESDIR}"/mark-identity.patch
+	"${FILESDIR}"/match-nth-highlight.patch
 )
 
 RDEPEND="
