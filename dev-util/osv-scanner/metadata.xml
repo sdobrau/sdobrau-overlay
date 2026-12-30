@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>serban.dobrau@gmail.com</email>
+		<name>Serban Dobrau</name>
+	</maintainer>
+	<longdescription lang="en">
+		OSV-Scanner is Google's frontend to the OSV.dev vulnerability database.
+		It scans project lockfiles, SBOMs, container images, and installed
+		packages, matching them against known vulnerabilities and reporting
+		results.
+	</longdescription>
+	<upstream>
+		<bugs-to>https://github.com/google/osv-scanner/issues</bugs-to>
+		<doc>https://google.github.io/osv-scanner/</doc>
+		<remote-id type="github">google/osv-scanner</remote-id>
+	</upstream>
+</pkgmetadata>
